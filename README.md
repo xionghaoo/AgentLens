@@ -99,7 +99,7 @@ npm run package:tauri
 
 触发方式：
 
-- 推送到 `main`，或在 Actions 页手动运行 `workflow_dispatch`：分别在 `windows-latest` 与 `macos-latest` 执行 `npm ci`、`npm run typecheck`，再调用现有脚本 `npm run package:win`（x64 NSIS）和 `npm run package:mac -- --target universal-apple-darwin`（同时包含 Intel 与 Apple Silicon 的 DMG）。成功后可在该次运行下载 artifact，保留 14 天。
+- 推送到 `main`，或在 Actions 页手动运行 `workflow_dispatch`：分别在 `windows-latest` 与 `macos-15-intel` 执行 `npm ci`、`npm run typecheck`，再调用现有脚本 `npm run package:win`（x64 NSIS）和 `npm run package:mac -- --target universal-apple-darwin`（同时包含 Intel 与 Apple Silicon 的 DMG）。成功后可在该次运行下载 artifact，保留 14 天。
 - 推送版本 tag：格式为 `v主版本.次版本.修订号`，可选预发布后缀，例如 `v1.0.0`、`v1.0.1-beta.1`。工作流会校验 tag 字符集与语义化版本格式；通过后按 tag 去掉前缀的版本覆盖本次安装包所用的 Tauri 版本，不改仓库里的 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。两平台都成功后，由单独的 Ubuntu 任务下载本次两个安装包、核对文件名与非空、生成 `SHA256SUMS.txt`，再创建一次 GitHub Release，并附带自动生成的说明。带 `-` 预发布标识的 tag 会标记为 prerelease。
 
 发版步骤：

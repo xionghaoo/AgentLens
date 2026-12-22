@@ -140,7 +140,7 @@ jobs:
   build-macos:
     name: macOS universal DMG
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -194,7 +194,7 @@ jobs:
             printf '%s\n' "${binaries[@]:-}"
             exit 1
           fi
-          lipo -verify_arch x86_64 arm64 "${binaries[0]}"
+          lipo "${binaries[0]}" -verify_arch x86_64 arm64
           files=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
           if [[ "${#files[@]}" -ne 1 ]]; then
             echo "Expected exactly one DMG, found ${#files[@]}."
