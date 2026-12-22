@@ -93,6 +93,30 @@ npm run package:tauri
 
 `src-tauri/tauri.conf.json` 已配置打包目标 `nsis`、`app`、`dmg`。macOS 最低系统版本配置为 `10.15`，该配置不能视为已验证。
 
+### 5. GitHub Actions 打包与发版
+
+工作流文件：`.github/workflows/package.yml`。全局权限为 `contents: read`；仅发布任务提升为 `contents: write`，并使用仓库内置 `GITHUB_TOKEN`。无需配置签名密钥。
+
+触发方式：
+
+- 推送到 `main`，或在 Actions 页手动运行 `workflow_dispatch`：分别在 `windows-latest` 与 `macos-latest` 执行 `npm ci`、`npm run typecheck`，再调用现有脚本 `npm run package:win`（x64 NSIS）和 `npm run package:mac -- --target universal-apple-darwin`（同时包含 Intel 与 Apple Silicon 的 DMG）。成功后可在该次运行下载 artifact，保留 14 天。
+- 推送版本 tag：格式为 `v主版本.次版本.修订号`，可选预发布后缀，例如 `v1.0.0`、`v1.0.1-beta.1`。工作流会校验 tag 字符集与语义化版本格式；通过后按 tag 去掉前缀的版本覆盖本次安装包所用的 Tauri 版本，不改仓库里的 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。两平台都成功后，由单独的 Ubuntu 任务下载本次两个安装包、核对文件名与非空、生成 `SHA256SUMS.txt`，再创建一次 GitHub Release，并附带自动生成的说明。带 `-` 预发布标识的 tag 会标记为 prerelease。
+
+发版步骤：
+
+1. 确认要发布的提交已在远端，且版本号尚未作为同名 tag 或 Release 使用。
+2. 创建并推送 tag，例如：`git tag v1.0.0` 然后 `git push origin v1.0.0`。预发布使用 `v1.0.1-beta.1` 这类名称。
+3. 等待 `Package` 工作流完成。到仓库 Releases 页下载 Windows NSIS、macOS universal DMG 与 `SHA256SUMS.txt`。
+
+限制：
+
+- Windows 安装包未做 Authenticode 签名。macOS CI 将 `APPLE_SIGNING_IDENTITY` 设为 `-`，对应用做本地 ad hoc 签名，以便 Apple Silicon 运行；没有 Developer ID，也没有公证。Windows 可能出现 SmartScreen 提示，macOS 仍可能被 Gatekeeper 拦截，需由使用者自行允许打开。
+- 同名 tag 若已有 Release，发布任务会失败退出，不会覆盖已有附件或说明。
+- `main` 与手动运行只上传 artifact，不创建 Release。
+- 源码中的应用版本仍以仓库配置为准；只有版本 tag 触发的安装包文件名与包内 Tauri 版本会改用 tag 版本。
+- macOS 打包目标已写入配置并由 CI 构建 universal DMG；这不等于已在本地 macOS 完成运行与界面验收。
+- Windows NSIS 对预发布版本号的兼容取决于 Tauri / NSIS 工具链。
+
 ---
 
 ## 用户指南

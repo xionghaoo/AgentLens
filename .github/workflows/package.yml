@@ -1,0 +1,303 @@
+name: Package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Validate trigger
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is_release: ${{ steps.meta.outputs.is_release }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Validate tag and resolve version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          is_release=false
+          version=""
+          prerelease=false
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            if [[ ! "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+              echo "Refusing unsafe or unsupported release tag: ${REF_NAME}"
+              exit 1
+            fi
+            is_release=true
+            version="${REF_NAME#v}"
+            if [[ "${version}" == *-* ]]; then
+              prerelease=true
+            fi
+          fi
+          {
+            echo "is_release=${is_release}"
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-windows:
+    name: Windows x64 NSIS
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Rust x64 target
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Package NSIS installer
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--target x86_64-pc-windows-msvc)
+          if [[ -n "${RELEASE_VERSION}" ]]; then
+            override_file="${GITHUB_WORKSPACE}/.tauri-ci-version.json"
+            printf '{"version":"%s"}\n' "${RELEASE_VERSION}" > "${override_file}"
+            args+=(--config "${override_file}")
+          fi
+          npm run package:win -- "${args[@]}"
+
+      - name: Collect NSIS installer
+        id: collect
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          shopt -s nullglob
+          files=(src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe)
+          if [[ "${#files[@]}" -ne 1 ]]; then
+            echo "Expected exactly one NSIS installer, found ${#files[@]}."
+            printf '%s\n' "${files[@]:-}"
+            exit 1
+          fi
+          installer="${files[0]}"
+          if [[ ! -s "${installer}" ]]; then
+            echo "NSIS installer is empty: ${installer}"
+            exit 1
+          fi
+          filename="$(basename "${installer}")"
+          if [[ "${filename}" != *x64* ]]; then
+            echo "NSIS installer is not an x64 package: ${filename}"
+            exit 1
+          fi
+          cp "${installer}" "artifacts/${filename}"
+          echo "path=artifacts/${filename}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-nsis
+          path: ${{ steps.collect.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: macOS universal DMG
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Rust Apple targets
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Package universal DMG
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          set -euo pipefail
+          args=(--target universal-apple-darwin)
+          if [[ -n "${RELEASE_VERSION}" ]]; then
+            override_file="${GITHUB_WORKSPACE}/.tauri-ci-version.json"
+            printf '{"version":"%s"}\n' "${RELEASE_VERSION}" > "${override_file}"
+            args+=(--config "${override_file}")
+          fi
+          npm run package:mac -- "${args[@]}"
+
+      - name: Collect universal DMG
+        id: collect
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          shopt -s nullglob
+          binaries=(src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app/Contents/MacOS/*)
+          if [[ "${#binaries[@]}" -ne 1 || ! -f "${binaries[0]}" ]]; then
+            echo "Expected exactly one macOS main binary, found ${#binaries[@]}."
+            printf '%s\n' "${binaries[@]:-}"
+            exit 1
+          fi
+          lipo -verify_arch x86_64 arm64 "${binaries[0]}"
+          files=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [[ "${#files[@]}" -ne 1 ]]; then
+            echo "Expected exactly one DMG, found ${#files[@]}."
+            printf '%s\n' "${files[@]:-}"
+            exit 1
+          fi
+          installer="${files[0]}"
+          if [[ ! -s "${installer}" ]]; then
+            echo "DMG is empty: ${installer}"
+            exit 1
+          fi
+          filename="$(basename "${installer}")"
+          if [[ "${filename}" != *universal* ]]; then
+            echo "DMG is not a universal package: ${filename}"
+            exit 1
+          fi
+          cp "${installer}" "artifacts/${filename}"
+          echo "path=artifacts/${filename}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal-dmg
+          path: ${{ steps.collect.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build-windows
+      - build-macos
+    if: needs.prepare.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Download platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify installers and write SHA256SUMS
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          exes=(dist/*.exe)
+          dmgs=(dist/*.dmg)
+          if [[ "${#exes[@]}" -ne 1 || "${#dmgs[@]}" -ne 1 ]]; then
+            echo "Expected exactly one NSIS installer and one DMG."
+            find dist -maxdepth 2 -type f -print
+            exit 1
+          fi
+          exe="${exes[0]}"
+          dmg="${dmgs[0]}"
+          if [[ ! -s "${exe}" || ! -s "${dmg}" ]]; then
+            echo "Downloaded installer is empty."
+            exit 1
+          fi
+          exe_name="$(basename "${exe}")"
+          dmg_name="$(basename "${dmg}")"
+          if [[ "${exe_name}" != *x64* || "${exe_name}" != *"${RELEASE_VERSION}"* ]]; then
+            echo "Windows installer name does not match x64 ${RELEASE_VERSION}: ${exe_name}"
+            exit 1
+          fi
+          if [[ "${dmg_name}" != *universal* || "${dmg_name}" != *"${RELEASE_VERSION}"* ]]; then
+            echo "macOS DMG name does not match universal ${RELEASE_VERSION}: ${dmg_name}"
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum "${exe_name}" "${dmg_name}" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; refusing to overwrite."
+            exit 1
+          fi
+          args=(
+            release create "${TAG_NAME}"
+            dist/*.exe
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+            --verify-tag
+            --title "${TAG_NAME}"
+            --generate-notes
+          )
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease --latest=false)
+          fi
+          gh "${args[@]}"
