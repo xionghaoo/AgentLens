@@ -1,0 +1,37 @@
+{
+  "name": "agentlens",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AgentLens — 本地离线 AI Agent 可观测性与上下文分析桌面应用 (Codex / Cursor / Antigravity)",
+  "author": "AgentLens",
+  "license": "MIT",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri",
+    "dev:renderer": "vite",
+    "build:renderer": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "tauri dev",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "package:win": "tauri build --bundles nsis",
+    "package:mac": "tauri build --bundles app,dmg",
+    "package:tauri": "tauri build"
+  },
+  "dependencies": {
+    "echarts": "^5.6.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.2",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

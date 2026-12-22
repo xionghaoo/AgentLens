@@ -1,0 +1,41 @@
+# Build outputs and dependencies
+node_modules/
+dist/
+target/
+/src-tauri/gen/
+/Tauri-Windows/
+/Tauri-macOS/
+*.tsbuildinfo
+*.exe
+*.msi
+*.dmg
+*.app/
+
+# Local QA data and reports from private sessions
+/work/
+/docs/*真实日志*.md
+/docs/试用版验收记录.md
+/docs/P1回归报告.md
+*.log
+*.jsonl
+*.csv
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Local configuration and signing keys
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.mobileprovision
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

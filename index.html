@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://localhost:5173 ws://localhost:5173 http://127.0.0.1:5173 ws://127.0.0.1:5173; object-src 'none'; base-uri 'self'; form-action 'none';"
+    />
+    <title>AgentLens · AI Agent 本地观测与上下文分析</title>
+    <style>
+      html, body, #root { margin: 0; height: 100%; background: #f5f7fb; color: #0f172a; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+      #boot-hint { padding: 48px 28px; font-size: 14px; }
+    </style>
+    <script src="./boot-diag.js"></script>
+  </head>
+  <body>
+    <div id="root">
+      <div id="boot-hint">正在加载 AgentLens 界面…</div>
+    </div>
+    <script type="module" src="/src/renderer/main.tsx"></script>
+  </body>
+</html>
