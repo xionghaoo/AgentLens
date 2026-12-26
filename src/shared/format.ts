@@ -64,6 +64,13 @@ export function formatNumber(value: number | null | undefined, quality?: MetricQ
   return formatted;
 }
 
+export function formatExactInteger(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) {
+    return '—';
+  }
+  return zhNumberFormatter.format(value);
+}
+
 export function formatMetric(metric: MetricValue | null | undefined): string {
   if (!metric || metric.value === null || metric.quality === 'unknown') {
     return '—';
@@ -131,7 +138,7 @@ export function formatDayKey(isoUtc: string, timezone?: string): string {
     const day = parts.find((p) => p.type === 'day')?.value ?? '01';
     return `${y}-${m}-${day}`;
   } catch {
-    return d.toISOString().slice(0, 10);
+    return 'undated';
   }
 }
 

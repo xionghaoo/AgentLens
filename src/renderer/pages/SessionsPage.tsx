@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDurationMs, formatLocalTime, formatNumber } from '../../shared/format';
+import { withQueryTimezone } from '../../shared/queryFilter';
 import type {
   QueryFilter,
   SessionListItem,
@@ -135,7 +136,7 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
     const params = listParamsRef.current;
     getBridge()
       .listSessions({
-        filter: params.filter,
+        filter: withQueryTimezone(params.filter),
         sortBy: params.sortBy,
         sortDir: params.sortDir,
         cursor: params.cursor,
@@ -338,6 +339,8 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
         models={models}
         showSearch
         onExport={onExport}
+        exportCsvLabel="导出会话脱敏 CSV"
+        exportJsonLabel="导出会话脱敏 JSON"
       />
 
       <div className={`sessions-layout ${isNarrow ? 'no-drawer' : ''}`}>

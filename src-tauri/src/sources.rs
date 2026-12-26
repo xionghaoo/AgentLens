@@ -20,6 +20,8 @@ use walkdir::WalkDir;
 const WATCH_DEBOUNCE_MS: u64 = 250;
 const SCAN_PROGRESS_THROTTLE_MS: u64 = 250;
 const PERIODIC_RESCAN_MS: u64 = 60_000;
+const WATCH_RETRY_MS: u64 = 5_000;
+const WATCH_ERROR_PREFIX: &str = "目录监听失败:";
 const MAX_QUEUE_FILES: usize = 2_048;
 const PROBE_MAX_DEPTH: usize = 5;
 const PROBE_MAX_ENTRIES: usize = 2_000;
@@ -66,7 +68,12 @@ struct WatchSlot {
     overflowed: bool,
     last_event: Instant,
     watcher: Option<RecommendedWatcher>,
+    watching: bool,
+    watch_error: Option<String>,
 }
+
+#[cfg(test)]
+static FORCE_WATCH_FAILURE: AtomicBool = AtomicBool::new(false);
 
 struct RuntimeState {
     app: Option<AppHandle>,
@@ -1209,8 +1216,119 @@ fn stop_all_watches() {
     drop(watches);
 }
 
+fn watch_error_message(detail: &str) -> String {
+    format!("{}{}", WATCH_ERROR_PREFIX, detail)
+}
+
+fn is_watch_diagnostic(message: &str) -> bool {
+    message.starts_with(WATCH_ERROR_PREFIX)
+}
+
+fn persist_watch_diagnostic(source_id: &str, error: Option<&str>) {
+    let db_path = lock_runtime().db_path.clone();
+    let Some(db_path) = db_path else {
+        return;
+    };
+    let Ok(db) = crate::db::open(&db_path) else {
+        return;
+    };
+    let _ = enable_foreign_keys(&db);
+    match error {
+        Some(message) => {
+            let _ = db.execute(
+                "UPDATE sources SET last_error = ?1 WHERE id = ?2",
+                params![message, source_id],
+            );
+        }
+        None => {
+            let existing: Option<String> = db
+                .query_row(
+                    "SELECT last_error FROM sources WHERE id = ?1",
+                    params![source_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten();
+            if existing.as_deref().map(is_watch_diagnostic).unwrap_or(false) {
+                let _ = db.execute(
+                    "UPDATE sources SET last_error = NULL WHERE id = ?1",
+                    params![source_id],
+                );
+            }
+        }
+    }
+    if let Some(app) = lock_runtime().app.clone() {
+        emit_source_health(&app, &db, source_id);
+    }
+}
+
+fn restore_watch_diagnostic_if_needed(db: &Connection, source_id: &str) {
+    let watch_error = {
+        let state = lock_runtime();
+        state
+            .watches
+            .get(source_id)
+            .and_then(|slot| slot.watch_error.clone())
+    };
+    if let Some(message) = watch_error {
+        let _ = db.execute(
+            "UPDATE sources SET last_error = ?1 WHERE id = ?2",
+            params![message, source_id],
+        );
+    }
+}
+
+fn watch_slot_is_healthy(slot: &WatchSlot, root_path: &Path) -> bool {
+    slot.watching
+        && slot.watcher.is_some()
+        && slot.watch_error.is_none()
+        && slot.root_path == root_path
+        && root_path.is_dir()
+}
+
+fn insert_failed_watch_slot(source_id: &str, root_path: &Path, message: String) {
+    let slot = WatchSlot {
+        root_path: root_path.to_path_buf(),
+        pending: 0,
+        overflowed: false,
+        last_event: Instant::now(),
+        watcher: None,
+        watching: false,
+        watch_error: Some(message.clone()),
+    };
+    lock_runtime()
+        .watches
+        .insert(source_id.to_string(), slot);
+    persist_watch_diagnostic(source_id, Some(&message));
+}
+
 fn watch_source(source_id: &str, root_path: &Path) {
+    {
+        let state = lock_runtime();
+        if let Some(slot) = state.watches.get(source_id) {
+            if watch_slot_is_healthy(slot, root_path) {
+                return;
+            }
+        }
+    }
     unwatch_source(source_id);
+    #[cfg(test)]
+    if FORCE_WATCH_FAILURE.load(Ordering::SeqCst) {
+        insert_failed_watch_slot(
+            source_id,
+            root_path,
+            watch_error_message("监听注册失败，将定期重试"),
+        );
+        return;
+    }
+    if !root_path.is_dir() {
+        insert_failed_watch_slot(
+            source_id,
+            root_path,
+            watch_error_message("授权目录当前不可访问，恢复后将重建监听"),
+        );
+        return;
+    }
     let source_id_owned = source_id.to_string();
     let callback_id = source_id_owned.clone();
     let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
@@ -1234,26 +1352,49 @@ fn watch_source(source_id: &str, root_path: &Path) {
                 slot.last_event = Instant::now();
             }
             Err(_) => {
+                let message = watch_error_message("监听事件中断，将定期重试");
                 slot.overflowed = true;
+                slot.watching = false;
+                slot.watch_error = Some(message.clone());
                 slot.last_event = Instant::now();
+                drop(state);
+                persist_watch_diagnostic(&callback_id, Some(&message));
+                return;
             }
         }
         drop(state);
     });
-    let mut slot = WatchSlot {
+    let mut watcher = match watcher {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            insert_failed_watch_slot(
+                source_id,
+                root_path,
+                watch_error_message(&format!("无法创建目录监听器（{}），将定期重试", err)),
+            );
+            return;
+        }
+    };
+    if let Err(err) = watcher.watch(root_path, RecursiveMode::Recursive) {
+        drop(watcher);
+        insert_failed_watch_slot(
+            source_id,
+            root_path,
+            watch_error_message(&format!("监听注册失败（{}），将定期重试", err)),
+        );
+        return;
+    }
+    let slot = WatchSlot {
         root_path: root_path.to_path_buf(),
         pending: 0,
         overflowed: false,
         last_event: Instant::now(),
-        watcher: None,
+        watcher: Some(watcher),
+        watching: true,
+        watch_error: None,
     };
-    if let Ok(mut watcher) = watcher {
-        if root_path.exists() {
-            let _ = watcher.watch(root_path, RecursiveMode::Recursive);
-        }
-        slot.watcher = Some(watcher);
-    }
     lock_runtime().watches.insert(source_id_owned, slot);
+    persist_watch_diagnostic(source_id, None);
 }
 
 fn start_watch_active_sources(db: &Connection) -> Result<()> {
@@ -1280,7 +1421,17 @@ fn start_watch_active_sources(db: &Connection) -> Result<()> {
         unwatch_source(stale);
     }
     for (id, path) in active {
-        watch_source(&id, &path);
+        let healthy = {
+            let state = lock_runtime();
+            state
+                .watches
+                .get(&id)
+                .map(|slot| watch_slot_is_healthy(slot, &path))
+                .unwrap_or(false)
+        };
+        if !healthy {
+            watch_source(&id, &path);
+        }
     }
     Ok(())
 }
@@ -1297,6 +1448,7 @@ fn ensure_supervisor() {
 
 fn supervisor_loop() {
     let mut last_periodic = Instant::now();
+    let mut last_watch_retry = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(50));
         let due_sources = {
@@ -1318,6 +1470,10 @@ fn supervisor_loop() {
         for source_id in due_sources {
             let _ = trigger_incremental_scan(&source_id);
         }
+        if last_watch_retry.elapsed() >= Duration::from_millis(WATCH_RETRY_MS) {
+            last_watch_retry = Instant::now();
+            retry_missing_watchers();
+        }
         if last_periodic.elapsed() >= Duration::from_millis(PERIODIC_RESCAN_MS) {
             last_periodic = Instant::now();
             let ids: Vec<String> = lock_runtime().watches.keys().cloned().collect();
@@ -1335,12 +1491,28 @@ fn retry_missing_watchers() {
         state
             .watches
             .iter()
-            .map(|(id, slot)| (id.clone(), slot.root_path.clone(), slot.watcher.is_some()))
+            .map(|(id, slot)| {
+                (
+                    id.clone(),
+                    slot.root_path.clone(),
+                    watch_slot_is_healthy(slot, &slot.root_path),
+                )
+            })
             .collect()
     };
-    for (source_id, root, has_watcher) in snapshot {
-        if !has_watcher || !root.exists() {
+    for (source_id, root, healthy) in snapshot {
+        if !healthy {
             watch_source(&source_id, &root);
+        }
+        let watch_error = {
+            let state = lock_runtime();
+            state
+                .watches
+                .get(&source_id)
+                .and_then(|slot| slot.watch_error.clone())
+        };
+        if let Some(message) = watch_error {
+            persist_watch_diagnostic(&source_id, Some(&message));
         }
     }
 }
@@ -1789,6 +1961,7 @@ fn run_scan_job(
             if events > 0 || rebuild {
                 let _ = rebuild_daily_rollups(&mut db, Some(&source_id));
             }
+            restore_watch_diagnostic_if_needed(&db, &source_id);
             finish("completed", scanned, total, bytes, events, errors, None);
         }
         emit_source_health(&app, &db, &source_id);
@@ -2335,10 +2508,79 @@ pub fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::{default_candidates, JobControl};
-    use std::sync::Arc;
+    use super::{
+        default_candidates, lock_runtime, retry_missing_watchers, unwatch_source, watch_source,
+        watch_slot_is_healthy, JobControl, RuntimeState, FORCE_WATCH_FAILURE, WATCH_ERROR_PREFIX,
+    };
+    use rusqlite::params;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
     use std::thread;
     use std::time::Duration;
+    use uuid::Uuid;
+
+    fn watch_test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentlens-{}-{}", prefix, Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn reset_runtime(db_path: PathBuf) {
+        super::stop_all_watches();
+        FORCE_WATCH_FAILURE.store(false, Ordering::SeqCst);
+        let mut state = lock_runtime();
+        *state = RuntimeState::new();
+        state.db_path = Some(db_path);
+        state.started = true;
+    }
+
+    fn seed_source(db_path: &PathBuf, source_id: &str, root: &PathBuf) {
+        let db = crate::db::open(db_path).expect("open synthetic db");
+        db.execute(
+            "INSERT INTO sources
+             (id, agent, root_alias, adapter_version, capabilities_json, state, scan_range_mode, created_utc)
+             VALUES (?1, 'codex', 'synthetic', 'codex-v1.0.0', '{}', 'active', 'all', '2026-01-01T00:00:00.000Z')",
+            params![source_id],
+        )
+        .expect("insert source");
+        db.execute(
+            "INSERT INTO source_paths (source_id, real_root_path) VALUES (?1, ?2)",
+            params![source_id, root.to_string_lossy().as_ref()],
+        )
+        .expect("insert path");
+    }
+
+    fn last_error(db_path: &PathBuf, source_id: &str) -> Option<String> {
+        let db = crate::db::open(db_path).expect("open synthetic db");
+        db.query_row(
+            "SELECT last_error FROM sources WHERE id = ?1",
+            params![source_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .expect("last_error")
+    }
+
+    fn slot_healthy(source_id: &str, root: &PathBuf) -> bool {
+        let state = lock_runtime();
+        state
+            .watches
+            .get(source_id)
+            .map(|slot| watch_slot_is_healthy(slot, root))
+            .unwrap_or(false)
+    }
+
+    fn slot_count() -> usize {
+        lock_runtime().watches.len()
+    }
 
     #[test]
     fn default_candidates_keep_home_sources_and_gate_windows_paths() {
@@ -2374,5 +2616,79 @@ mod tests {
         control.resume();
         let cancelled = handle.join().expect("pause waiter");
         assert!(!cancelled);
+    }
+
+    #[test]
+    fn watch_registration_failure_is_not_success_and_retries_after_recovery() {
+        let _guard = watch_test_lock();
+        let root = temp_dir("watch-recover");
+        let db_path = root.join("agentlens.db");
+        let source_id = "src_watch_recover";
+        reset_runtime(db_path.clone());
+        seed_source(&db_path, source_id, &root);
+
+        FORCE_WATCH_FAILURE.store(true, Ordering::SeqCst);
+        watch_source(source_id, &root);
+        assert!(!slot_healthy(source_id, &root));
+        let failed = last_error(&db_path, source_id).expect("watch diagnostic");
+        assert!(failed.starts_with(WATCH_ERROR_PREFIX));
+        assert_eq!(slot_count(), 1);
+
+        watch_source(source_id, &root);
+        assert_eq!(slot_count(), 1);
+        assert!(!slot_healthy(source_id, &root));
+
+        FORCE_WATCH_FAILURE.store(false, Ordering::SeqCst);
+        retry_missing_watchers();
+        assert!(slot_healthy(source_id, &root));
+        assert_eq!(last_error(&db_path, source_id), None);
+        assert_eq!(slot_count(), 1);
+
+        watch_source(source_id, &root);
+        retry_missing_watchers();
+        assert_eq!(slot_count(), 1);
+        assert!(slot_healthy(source_id, &root));
+
+        unwatch_source(source_id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_directory_rebuilds_watch_after_restore() {
+        let _guard = watch_test_lock();
+        let parent = temp_dir("watch-missing");
+        let root = parent.join("logs");
+        fs::create_dir_all(&root).expect("logs dir");
+        let db_path = parent.join("agentlens.db");
+        let source_id = "src_watch_missing";
+        reset_runtime(db_path.clone());
+        seed_source(&db_path, source_id, &root);
+
+        watch_source(source_id, &root);
+        assert!(slot_healthy(source_id, &root));
+
+        if fs::remove_dir_all(&root).is_err() {
+            {
+                let mut state = lock_runtime();
+                if let Some(slot) = state.watches.get_mut(source_id) {
+                    slot.watcher = None;
+                    slot.watching = false;
+                }
+            }
+            fs::remove_dir_all(&root).expect("remove watched dir");
+        }
+        retry_missing_watchers();
+        assert!(!slot_healthy(source_id, &root));
+        let missing = last_error(&db_path, source_id).expect("missing diagnostic");
+        assert!(missing.starts_with(WATCH_ERROR_PREFIX));
+
+        fs::create_dir_all(&root).expect("restore watched dir");
+        retry_missing_watchers();
+        assert!(slot_healthy(source_id, &root));
+        assert_eq!(last_error(&db_path, source_id), None);
+        assert_eq!(slot_count(), 1);
+
+        unwatch_source(source_id);
+        let _ = fs::remove_dir_all(&parent);
     }
 }

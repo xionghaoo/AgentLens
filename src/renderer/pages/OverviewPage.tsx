@@ -6,8 +6,10 @@ import {
   formatLocalTime,
   formatMetric,
   formatNumber,
-  formatPercent
+  formatPercent,
+  getLocalTimezone
 } from '../../shared/format';
+import { localDayClickToUtcRange } from '../../shared/localDay';
 import type { OverviewResponse, QueryFilter } from '../../shared/types';
 import { AgentBadge, QualityBadge, SourceStateBadge } from '../components/Badge';
 import { EChartBox } from '../components/EChartBox';
@@ -125,6 +127,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         projects={data.availableProjects}
         models={data.availableModels}
         onExport={onExport}
+        exportCsvLabel="导出会话脱敏 CSV"
+        exportJsonLabel="导出会话脱敏 JSON"
       />
 
       {data.coverageNotices.length > 0 && (
@@ -289,9 +293,12 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               height={260}
               onPointClick={(params) => {
                 if (params.name && /^\d{4}-\d{2}-\d{2}$/.test(params.name)) {
+                  const timezone = filter.timezone || data.timezone || getLocalTimezone();
+                  const range = localDayClickToUtcRange(params.name, timezone);
                   onNavigateSessions({
-                    startUtc: `${params.name}T00:00:00.000Z`,
-                    endUtc: `${params.name}T23:59:59.999Z`
+                    startUtc: range.startUtc,
+                    endUtc: range.endUtc,
+                    timezone: range.timezone
                   });
                 }
               }}

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatBytes, formatDurationMs, formatLocalTime, formatNumber, formatPercent } from '../../shared/format';
+import { withQueryTimezone } from '../../shared/queryFilter';
 import type {
   OptimizationRuleId,
   QueryFilter,
@@ -16,6 +17,7 @@ interface ToolsSkillsPageProps {
   projects: string[];
   models: string[];
   onJumpEvidence: (eventId: string) => void;
+  onExport?: (format: 'csv' | 'json') => void;
   refreshTick: number;
 }
 
@@ -25,6 +27,7 @@ export const ToolsSkillsPage: React.FC<ToolsSkillsPageProps> = ({
   projects,
   models,
   onJumpEvidence,
+  onExport,
   refreshTick
 }) => {
   const [tab, setTab] = useState<'mcp' | 'shell' | 'files' | 'skills'>('mcp');
@@ -34,7 +37,7 @@ export const ToolsSkillsPage: React.FC<ToolsSkillsPageProps> = ({
   const loadData = () => {
     setLoading(true);
     getBridge()
-      .queryToolsAndSkills(filter)
+      .queryToolsAndSkills(withQueryTimezone(filter))
       .then((res) => setData(res))
       .catch(() => {})
       .finally(() => setLoading(false));
@@ -108,7 +111,15 @@ export const ToolsSkillsPage: React.FC<ToolsSkillsPageProps> = ({
 
   return (
     <div className="stack">
-      <FilterBar filter={filter} onChange={onFilterChange} projects={projects} models={models} />
+      <FilterBar
+        filter={filter}
+        onChange={onFilterChange}
+        projects={projects}
+        models={models}
+        onExport={onExport}
+        exportCsvLabel="导出工具统计 CSV"
+        exportJsonLabel="导出工具统计 JSON"
+      />
 
       <div className="card">
         <div className="tabs">

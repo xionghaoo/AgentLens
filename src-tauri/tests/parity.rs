@@ -1,5 +1,5 @@
 use agentlens_lib::{db, ingest, insights, metrics, sessions};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -242,16 +242,85 @@ fn read_evidence(conn: &mut Connection, event_id: &str, load_preview: bool) -> V
 }
 
 fn export_report(conn: &mut Connection, format: &str, target_path: &Path) -> Value {
-    insights::handle(
-        conn,
-        "export_report",
-        &json!({
-            "filter": {},
-            "format": format,
-            "targetPath": target_path.to_string_lossy()
-        }),
-    )
-    .expect("export_report")
+    export_report_with(conn, format, target_path, json!({}), None)
+}
+
+fn export_report_with(
+    conn: &mut Connection,
+    format: &str,
+    target_path: &Path,
+    filter: Value,
+    report_kind: Option<&str>,
+) -> Value {
+    let mut payload = json!({
+        "filter": filter,
+        "format": format,
+        "targetPath": target_path.to_string_lossy()
+    });
+    if let Some(kind) = report_kind {
+        payload["reportKind"] = json!(kind);
+    }
+    insights::handle(conn, "export_report", &payload).expect("export_report")
+}
+
+fn daily_day_map(days: &[Value]) -> Vec<(String, i64, i64, i64, i64)> {
+    days.iter()
+        .map(|day| {
+            (
+                json_str(day, "date", "date").unwrap_or("").to_string(),
+                json_i64(day, "input", "input").unwrap_or(-1),
+                json_i64(day, "output", "output").unwrap_or(-1),
+                json_i64(day, "total", "total").unwrap_or(-1),
+                json_i64(day, "recordCount", "record_count").unwrap_or(-1),
+            )
+        })
+        .collect()
+}
+
+fn parse_daily_csv(text: &str) -> Vec<(String, i64, i64, i64, i64)> {
+    let mut rows = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if index == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = line.split(',').collect();
+        assert!(cells.len() >= 5, "daily csv row should have 5 columns");
+        rows.push((
+            cells[0].to_string(),
+            cells[1].parse::<i64>().unwrap_or(-1),
+            cells[2].parse::<i64>().unwrap_or(-1),
+            cells[3].parse::<i64>().unwrap_or(-1),
+            cells[4].parse::<i64>().unwrap_or(-1),
+        ));
+    }
+    rows
+}
+
+fn shanghai_local_day_filter(date: &str) -> Value {
+    let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("shanghai day");
+    let prev = day - chrono::Duration::days(1);
+    json!({
+        "timezone": "Asia/Shanghai",
+        "startUtc": format!("{prev}T16:00:00.000Z"),
+        "endUtc": format!("{day}T16:00:00.000Z")
+    })
+}
+
+fn sum_screen_tool_calls(tools: &Value) -> i64 {
+    let mut total = 0;
+    for row in json_array(tools, "mcpTools", "mcp_tools") {
+        total += json_i64(row, "totalCalls", "total_calls").unwrap_or(0);
+    }
+    for row in json_array(tools, "shellAndBuiltinTools", "shell_and_builtin_tools") {
+        total += json_i64(row, "totalCalls", "total_calls").unwrap_or(0);
+    }
+    total
+}
+
+fn sum_exported_tool_calls(rows: &[Value]) -> i64 {
+    rows.iter()
+        .map(|row| json_i64(row, "total_calls", "totalCalls").unwrap_or(0))
+        .sum()
 }
 
 fn find_source_slice<'a>(overview: &'a Value, agent: &str) -> &'a Value {
@@ -1204,4 +1273,313 @@ fn real_qa_incremental_scan_and_query_timings() {
         sql_count(&conn, "SELECT COUNT(*) FROM tool_calls"),
         sql_count(&conn, "SELECT COUNT(*) FROM issues")
     );
+}
+
+#[test]
+fn daily_usage_export_matches_screen_for_shanghai_local_day_and_cross_utc() {
+    let ws = TempWorkspace::create("daily-export");
+    let codex_dir = ws.root.join("codex");
+    fs::create_dir_all(&codex_dir).expect("codex dir");
+    let session_id = "0195c0de-0122-7e5f-8901-23456789abcd";
+    let lines = [
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-20T01:00:00.000Z",
+            "payload": {
+                "id": session_id,
+                "cwd": "C:\\Users\\synthetic_dev\\workspace\\demo-app",
+                "model": "gpt-5-codex"
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "turn_context",
+            "timestamp": "2026-12-20T01:00:00.500Z",
+            "payload": {
+                "thread_id": session_id,
+                "session_id": session_id,
+                "turn_id": "turn_01",
+                "model": "gpt-5-codex"
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "token_usage_record",
+            "timestamp": "2026-12-21T15:59:59.000Z",
+            "payload": {
+                "thread_id": session_id,
+                "session_id": session_id,
+                "turn_id": "turn_01",
+                "response_id": "resp_before",
+                "model": "gpt-5-codex",
+                "usage": { "input_tokens": 11, "cached_input_tokens": 1, "output_tokens": 1 }
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "token_usage_record",
+            "timestamp": "2026-12-21T16:00:00.000Z",
+            "payload": {
+                "thread_id": session_id,
+                "session_id": session_id,
+                "turn_id": "turn_01",
+                "response_id": "resp_start",
+                "model": "gpt-5-codex",
+                "usage": { "input_tokens": 100, "cached_input_tokens": 10, "output_tokens": 10 }
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "token_usage_record",
+            "timestamp": "2026-12-22T15:59:59.000Z",
+            "payload": {
+                "thread_id": session_id,
+                "session_id": session_id,
+                "turn_id": "turn_01",
+                "response_id": "resp_end",
+                "model": "gpt-5-codex",
+                "usage": { "input_tokens": 200, "cached_input_tokens": 20, "output_tokens": 20 }
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "token_usage_record",
+            "timestamp": "2026-12-22T16:00:00.000Z",
+            "payload": {
+                "thread_id": session_id,
+                "session_id": session_id,
+                "turn_id": "turn_01",
+                "response_id": "resp_after",
+                "model": "gpt-5-codex",
+                "usage": { "input_tokens": 300, "cached_input_tokens": 30, "output_tokens": 30 }
+            }
+        })
+        .to_string(),
+    ];
+    write_file(
+        &codex_dir.join(format!("rollout-2026-12-20T01-00-00-{session_id}.jsonl")),
+        &format!("{}\n", lines.join("\n")),
+    );
+    let mut conn = db::open(&ws.db_path).expect("open db");
+    let source_id = format!("src_{}", Uuid::new_v4());
+    insert_source(&conn, &source_id, "codex", "CODEX · daily", &codex_dir);
+    scan_source(&mut conn, &source_id, false);
+
+    let filter = shanghai_local_day_filter("2026-12-22");
+    let usage = query_usage(&mut conn, filter.clone());
+    let daily = json_get(&usage, "dailyTotals", "daily_totals").expect("dailyTotals");
+    let screen_days = daily_day_map(json_array(daily, "days", "days"));
+    assert_eq!(screen_days.len(), 1);
+    assert_eq!(screen_days[0].0, "2026-12-22");
+    assert_eq!(screen_days[0].1, 300);
+    assert_eq!(screen_days[0].2, 30);
+    assert_eq!(screen_days[0].3, 330);
+    assert_eq!(screen_days[0].4, 2);
+
+    let date_only_usage = query_usage(
+        &mut conn,
+        json!({
+            "timezone": "Asia/Shanghai",
+            "startUtc": "2026-12-22",
+            "endUtc": "2026-12-22"
+        }),
+    );
+    let date_only_daily = json_get(&date_only_usage, "dailyTotals", "daily_totals").expect("date-only dailyTotals");
+    let date_only_days = daily_day_map(json_array(date_only_daily, "days", "days"));
+    assert_eq!(date_only_days, screen_days);
+
+    let precise_utc_usage = query_usage(
+        &mut conn,
+        json!({
+            "timezone": "Asia/Shanghai",
+            "startUtc": "2026-12-22T00:00:00.000Z",
+            "endUtc": "2026-12-23T00:00:00.000Z"
+        }),
+    );
+    let precise_utc_daily = json_get(&precise_utc_usage, "dailyTotals", "daily_totals").expect("precise utc dailyTotals");
+    let precise_utc_days = daily_day_map(json_array(precise_utc_daily, "days", "days"));
+    assert_eq!(precise_utc_days.len(), 2);
+    assert_eq!(precise_utc_days.iter().find(|row| row.0 == "2026-12-22").map(|row| row.3), Some(220));
+    assert_eq!(precise_utc_days.iter().find(|row| row.0 == "2026-12-23").map(|row| row.3), Some(330));
+
+    let csv_path = ws.root.join("daily.csv");
+    let json_path = ws.root.join("daily.json");
+    let exported_csv = export_report_with(&mut conn, "csv", &csv_path, filter.clone(), Some("daily_usage"));
+    let exported_json = export_report_with(&mut conn, "json", &json_path, filter.clone(), Some("daily_usage"));
+    assert_eq!(json_str(&exported_csv, "reportKind", "report_kind"), Some("daily_usage"));
+    assert_eq!(json_bool(&exported_csv, "truncated", "truncated"), Some(false));
+    assert_eq!(json_i64(&exported_csv, "exportedRows", "exported_rows"), Some(1));
+    let csv_rows = parse_daily_csv(&fs::read_to_string(&csv_path).expect("read daily csv"));
+    assert_eq!(csv_rows, screen_days);
+    let json_payload: Value = serde_json::from_str(&fs::read_to_string(&json_path).expect("read daily json")).expect("parse daily json");
+    let json_rows = daily_day_map(json_array(&json_payload, "rows", "rows"));
+    assert_eq!(json_rows, screen_days);
+    assert_eq!(json_str(&exported_json, "timezone", "timezone"), Some("Asia/Shanghai"));
+
+    let tools_path = ws.root.join("tools.json");
+    let tools_exported = export_report_with(&mut conn, "json", &tools_path, json!({ "timezone": "Asia/Shanghai" }), Some("tools"));
+    assert_eq!(json_str(&tools_exported, "reportKind", "report_kind"), Some("tools"));
+    let tools_text = fs::read_to_string(&tools_path).expect("read tools export");
+    assert!(!tools_text.contains("input_tokens"));
+    assert!(!tools_text.contains("cached_input_tokens"));
+
+    let sessions_path = ws.root.join("sessions.json");
+    let sessions_exported = export_report_with(&mut conn, "json", &sessions_path, json!({}), None);
+    assert_eq!(json_i64(&sessions_exported, "exportedRows", "exported_rows"), Some(1));
+    assert_eq!(json_bool(&sessions_exported, "truncated", "truncated"), Some(false));
+    let sessions_payload: Value =
+        serde_json::from_str(&fs::read_to_string(&sessions_path).expect("read sessions json")).expect("parse sessions json");
+    assert_eq!(json_array(&sessions_payload, "rows", "rows").len(), 1);
+    assert_eq!(json_bool(&sessions_payload, "truncated", "truncated"), Some(false));
+}
+
+#[test]
+#[ignore]
+fn qa_export_daily_usage_matches_screen() {
+    let db_path = std::env::var("AL_QA_DB").expect("AL_QA_DB");
+    let path = PathBuf::from(&db_path);
+    assert!(path.is_absolute(), "AL_QA_DB must be an absolute path");
+    let mut conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open readonly qa db");
+    let usage = query_usage(&mut conn, json!({}));
+    let daily = json_get(&usage, "dailyTotals", "daily_totals").expect("dailyTotals");
+    let timezone = json_str(daily, "timezone", "timezone").unwrap_or("UTC").to_string();
+    let screen_days = daily_day_map(json_array(daily, "days", "days"));
+    let export_root = std::env::temp_dir().join(format!("agentlens-qa-daily-export-{}", Uuid::new_v4()));
+    fs::create_dir_all(&export_root).expect("create qa export temp dir");
+    let csv_path = export_root.join("daily.csv");
+    let json_path = export_root.join("daily.json");
+    let filter = json!({ "timezone": timezone });
+    export_report_with(&mut conn, "csv", &csv_path, filter.clone(), Some("daily_usage"));
+    export_report_with(&mut conn, "json", &json_path, filter.clone(), Some("daily_usage"));
+    let csv_rows = parse_daily_csv(&fs::read_to_string(&csv_path).expect("read qa daily csv"));
+    let json_payload: Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read qa daily json")).expect("parse qa daily json");
+    let json_rows = daily_day_map(json_array(&json_payload, "rows", "rows"));
+    println!(
+        "qa_daily_export timezone={} day_count={} csv_count={} json_count={}",
+        timezone,
+        screen_days.len(),
+        csv_rows.len(),
+        json_rows.len()
+    );
+    assert_eq!(csv_rows, screen_days);
+    assert_eq!(json_rows, screen_days);
+    for day in &screen_days {
+        println!(
+            "qa_daily_export date={} input={} output={} total={} recordCount={}",
+            day.0, day.1, day.2, day.3, day.4
+        );
+    }
+
+    let day_filter = if timezone == "Asia/Shanghai" {
+        json!({
+            "timezone": timezone,
+            "startUtc": "2026-12-21T16:00:00.000Z",
+            "endUtc": "2026-12-22T16:00:00.000Z"
+        })
+    } else {
+        json!({
+            "timezone": timezone,
+            "startUtc": "2026-12-22",
+            "endUtc": "2026-12-22"
+        })
+    };
+    let day_usage = query_usage(&mut conn, day_filter.clone());
+    let day_daily = json_get(&day_usage, "dailyTotals", "daily_totals").expect("day dailyTotals");
+    let day_screen = daily_day_map(json_array(day_daily, "days", "days"));
+    let day_csv_path = export_root.join("daily-2026-12-22.csv");
+    let day_json_path = export_root.join("daily-2026-12-22.json");
+    export_report_with(
+        &mut conn,
+        "csv",
+        &day_csv_path,
+        day_filter.clone(),
+        Some("daily_usage"),
+    );
+    export_report_with(
+        &mut conn,
+        "json",
+        &day_json_path,
+        day_filter,
+        Some("daily_usage"),
+    );
+    let day_csv_rows = parse_daily_csv(&fs::read_to_string(&day_csv_path).expect("read qa day csv"));
+    let day_json_payload: Value = serde_json::from_str(
+        &fs::read_to_string(&day_json_path).expect("read qa day json"),
+    )
+    .expect("parse qa day json");
+    let day_json_rows = daily_day_map(json_array(&day_json_payload, "rows", "rows"));
+    let day_row = day_screen
+        .iter()
+        .find(|row| row.0 == "2026-12-22")
+        .cloned()
+        .unwrap_or(("2026-12-22".to_string(), 0, 0, 0, 0));
+    println!(
+        "qa_daily_export date=2026-12-22 screen_total={} csv_total={} json_total={} recordCount={} day_count={}",
+        day_row.3,
+        day_csv_rows.iter().find(|row| row.0 == "2026-12-22").map(|row| row.3).unwrap_or(0),
+        day_json_rows.iter().find(|row| row.0 == "2026-12-22").map(|row| row.3).unwrap_or(0),
+        day_row.4,
+        day_screen.len()
+    );
+    assert_eq!(day_csv_rows, day_screen);
+    assert_eq!(day_json_rows, day_screen);
+
+    let utc_filter = json!({
+        "timezone": timezone,
+        "startUtc": "2026-12-22T00:00:00.000Z",
+        "endUtc": "2026-12-23T00:00:00.000Z"
+    });
+    let utc_usage = query_usage(&mut conn, utc_filter.clone());
+    let utc_daily = json_get(&utc_usage, "dailyTotals", "daily_totals").expect("utc dailyTotals");
+    let utc_screen = daily_day_map(json_array(utc_daily, "days", "days"));
+    let utc_csv_path = export_root.join("daily-utc-2026-12-22.csv");
+    let utc_json_path = export_root.join("daily-utc-2026-12-22.json");
+    export_report_with(&mut conn, "csv", &utc_csv_path, utc_filter.clone(), Some("daily_usage"));
+    export_report_with(&mut conn, "json", &utc_json_path, utc_filter, Some("daily_usage"));
+    let utc_csv_rows = parse_daily_csv(&fs::read_to_string(&utc_csv_path).expect("read qa utc csv"));
+    let utc_json_payload: Value = serde_json::from_str(
+        &fs::read_to_string(&utc_json_path).expect("read qa utc json"),
+    )
+    .expect("parse qa utc json");
+    let utc_json_rows = daily_day_map(json_array(&utc_json_payload, "rows", "rows"));
+    println!(
+        "qa_daily_export precise_utc day_count={} csv_count={} json_count={}",
+        utc_screen.len(),
+        utc_csv_rows.len(),
+        utc_json_rows.len()
+    );
+    assert_eq!(utc_csv_rows, utc_screen);
+    assert_eq!(utc_json_rows, utc_screen);
+
+    let tools = query_tools(&mut conn, json!({ "timezone": timezone }));
+    let screen_tool_calls = sum_screen_tool_calls(&tools);
+    let tools_json_path = export_root.join("tools.json");
+    let tools_exported = export_report_with(
+        &mut conn,
+        "json",
+        &tools_json_path,
+        json!({ "timezone": timezone }),
+        Some("tools"),
+    );
+    let tools_payload: Value = serde_json::from_str(
+        &fs::read_to_string(&tools_json_path).expect("read qa tools json"),
+    )
+    .expect("parse qa tools json");
+    let exported_tool_calls = sum_exported_tool_calls(json_array(&tools_payload, "rows", "rows"));
+    println!(
+        "qa_tools_export screen_total_calls={} export_total_calls={} export_rows={} truncated={}",
+        screen_tool_calls,
+        exported_tool_calls,
+        json_array(&tools_payload, "rows", "rows").len(),
+        json_bool(&tools_exported, "truncated", "truncated").unwrap_or(false)
+    );
+    if json_bool(&tools_exported, "truncated", "truncated") == Some(false) {
+        assert_eq!(exported_tool_calls, screen_tool_calls);
+    }
+    let _ = fs::remove_dir_all(&export_root);
 }

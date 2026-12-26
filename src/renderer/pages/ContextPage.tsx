@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type * as echarts from 'echarts';
 import { formatBytes, formatLocalTime, formatMetric, formatNumber } from '../../shared/format';
+import { withQueryTimezone } from '../../shared/queryFilter';
 import type {
   ContextComparisonResponse,
   QueryFilter,
@@ -115,7 +116,7 @@ export const ContextPage: React.FC<ContextPageProps> = ({
     sessionsPendingRefreshRef.current = false;
 
     getBridge()
-      .listSessions({ filter: filterRef.current, sortBy: 'known_usage', sortDir: 'desc', limit: 100 })
+      .listSessions({ filter: withQueryTimezone(filterRef.current), sortBy: 'known_usage', sortDir: 'desc', limit: 100 })
       .then((res) => {
         if (!mountedRef.current || sessionsReqSeqRef.current !== requestSeq) return;
         setSessions(res.items);

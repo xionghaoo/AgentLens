@@ -1,11 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type * as echarts from 'echarts';
-import { formatLocalTime, formatMetric, formatNumber, formatPercent } from '../../shared/format';
-import type { QueryFilter, UsageAnalyticsResponse } from '../../shared/types';
+import { formatExactInteger, formatLocalTime, formatMetric, formatNumber, formatPercent } from '../../shared/format';
+import { withQueryTimezone } from '../../shared/queryFilter';
+import type { DailyTokenTotals, QueryFilter, UsageAnalyticsResponse } from '../../shared/types';
 import { getBridge } from '../api/client';
 import { AgentBadge, QualityBadge } from '../components/Badge';
 import { EChartBox } from '../components/EChartBox';
 import { FilterBar } from '../components/FilterBar';
+import { KpiCard } from '../components/KpiCard';
+import { formatTokenAmount, TokenAmount } from '../components/TokenAmount';
 
 interface UsagePageProps {
   filter: QueryFilter;
@@ -15,6 +18,177 @@ interface UsagePageProps {
   onJumpEvidence: (eventId: string) => void;
   onExport: (format: 'csv' | 'json') => void;
   refreshTick: number;
+}
+
+const DAILY_TOTALS_PAGE_SIZE = 14;
+
+function dailyTotalsErrorText(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  return '用量分析加载失败';
+}
+
+function DailyTotalsKpiSubtext({
+  input,
+  output,
+  recordCount
+}: {
+  input: number | null;
+  output: number | null;
+  recordCount: number;
+}) {
+  return (
+    <>
+      输入 <TokenAmount value={input} /> · 输出 <TokenAmount value={output} /> ·{' '}
+      {formatExactInteger(recordCount)} 条
+    </>
+  );
+}
+
+function DailyTotalsPanel({
+  dailyTotals,
+  pageResetKey
+}: {
+  dailyTotals: DailyTokenTotals;
+  pageResetKey: string;
+}) {
+  const [page, setPage] = useState(0);
+  const days = dailyTotals.days;
+  const pageCount = Math.max(1, Math.ceil(days.length / DAILY_TOTALS_PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const visibleDays = days.slice(
+    safePage * DAILY_TOTALS_PAGE_SIZE,
+    safePage * DAILY_TOTALS_PAGE_SIZE + DAILY_TOTALS_PAGE_SIZE
+  );
+  const excluded = dailyTotals.excluded;
+  const excludedCount =
+    excluded.incomparable + excluded.snapshotOrCumulative + excluded.undated + excluded.missingFields;
+
+  useEffect(() => {
+    setPage(0);
+  }, [pageResetKey]);
+
+  useEffect(() => {
+    if (page !== safePage) {
+      setPage(safePage);
+    }
+  }, [page, safePage]);
+
+  return (
+    <div className="card daily-totals-card">
+      <div className="card-header">
+        <div>
+          <h3 className="card-title">每日 Token 总消耗</h3>
+          <div className="card-subtitle">
+            本地今日与当前筛选区间的可核实合计；明细始终按天，不受下方周/月聚合影响
+          </div>
+        </div>
+      </div>
+
+      <p className="daily-totals-summary">
+        按本地自然日合计可核实的输入（含缓存）与输出。数字用万或亿显示，悬停或键盘聚焦可看精确值。
+      </p>
+
+      <div className="kpi-grid" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', marginBottom: 12 }}>
+        <KpiCard
+          label={`本地今日（${dailyTotals.todayDate}）`}
+          valueText={<TokenAmount value={dailyTotals.today.total} />}
+          isUnknown={dailyTotals.today.total === null}
+          subtext={
+            <DailyTotalsKpiSubtext
+              input={dailyTotals.today.input}
+              output={dailyTotals.today.output}
+              recordCount={dailyTotals.today.recordCount}
+            />
+          }
+        />
+        <KpiCard
+          label="筛选区间可核实合计"
+          valueText={<TokenAmount value={dailyTotals.range.total} />}
+          isUnknown={dailyTotals.range.total === null}
+          subtext={
+            <DailyTotalsKpiSubtext
+              input={dailyTotals.range.input}
+              output={dailyTotals.range.output}
+              recordCount={dailyTotals.range.recordCount}
+            />
+          }
+        />
+      </div>
+
+      {days.length === 0 ? (
+        <div className="empty-state">当前筛选暂无可核实的每日 Token 总消耗</div>
+      ) : (
+        <>
+          <div className="table-wrap daily-totals-table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>日期</th>
+                  <th className="right">输入（含缓存）</th>
+                  <th className="right">输出</th>
+                  <th className="right">总消耗</th>
+                  <th className="right">记录数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleDays.map((row) => (
+                  <tr key={row.date}>
+                    <td className="num">{row.date}</td>
+                    <td className="right num">
+                      <TokenAmount value={row.input} />
+                    </td>
+                    <td className="right num">
+                      <TokenAmount value={row.output} />
+                    </td>
+                    <td className="right num">
+                      <TokenAmount value={row.total} />
+                    </td>
+                    <td className="right num">{formatExactInteger(row.recordCount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {pageCount > 1 && (
+            <div className="daily-totals-pager">
+              <button className="btn btn-sm" disabled={safePage <= 0} onClick={() => setPage(safePage - 1)}>
+                上一页
+              </button>
+              <span>
+                {safePage + 1} / {pageCount}
+              </span>
+              <button
+                className="btn btn-sm"
+                disabled={safePage >= pageCount - 1}
+                onClick={() => setPage(safePage + 1)}
+              >
+                下一页
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      <details className="daily-totals-details">
+        <summary>统计口径说明</summary>
+        <ul className="daily-totals-notes">
+          <li>时区：{dailyTotals.timezone}。{dailyTotals.notes.timezone}</li>
+          <li>统计公式：{dailyTotals.notes.formula}</li>
+          <li>缺失数据：{dailyTotals.notes.missingData}</li>
+          <li>未纳入来源：{dailyTotals.notes.excludedSources}</li>
+          {excludedCount > 0 && (
+            <li>
+              当前筛选下未计入：不可比 {formatExactInteger(excluded.incomparable)} 条，快照/累计{' '}
+              {formatExactInteger(excluded.snapshotOrCumulative)} 条，未定日期 {formatExactInteger(excluded.undated)} 条，缺字段{' '}
+              {formatExactInteger(excluded.missingFields)} 条
+            </li>
+          )}
+        </ul>
+      </details>
+    </div>
+  );
 }
 
 export const UsagePage: React.FC<UsagePageProps> = ({
@@ -30,23 +204,44 @@ export const UsagePage: React.FC<UsagePageProps> = ({
   const [groupBy, setGroupBy] = useState<'agent' | 'project' | 'model'>('agent');
   const [data, setData] = useState<UsageAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const queryKey = useMemo(
+    () => JSON.stringify({ filter, granularity, groupBy }),
+    [filter, granularity, groupBy]
+  );
+  const loadedQueryKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    const isSameQuery = loadedQueryKeyRef.current === queryKey;
+    if (!isSameQuery) {
+      setData(null);
+      setError(null);
+    }
     setLoading(true);
     getBridge()
-      .queryUsage({ filter, granularity, groupBy })
+      .queryUsage({ filter: withQueryTimezone(filter), granularity, groupBy })
       .then((res) => {
-        if (!cancelled) setData(res);
+        if (!cancelled) {
+          loadedQueryKeyRef.current = queryKey;
+          setData(res);
+          setError(null);
+        }
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!cancelled) {
+          loadedQueryKeyRef.current = queryKey;
+          setData(null);
+          setError(dailyTotalsErrorText(err));
+        }
+      })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [filter, granularity, groupBy, refreshTick]);
+  }, [filter, granularity, groupBy, queryKey, refreshTick]);
 
   const chartOption = useMemo<echarts.EChartsOption>(() => {
     if (!data || data.series.length === 0) return {};
@@ -58,15 +253,35 @@ export const UsagePage: React.FC<UsagePageProps> = ({
 
     const sumBy = (bucket: string, field: 'cacheRead' | 'uncached' | 'output') => {
       const pts = verifiableSeries.filter((s) => s.bucket === bucket);
-      return pts.reduce<number>((acc, p) => acc + (p[field] ?? 0), 0);
+      let sum: number | null = null;
+      for (const point of pts) {
+        const value = point[field];
+        if (value === null || value === undefined) {
+          continue;
+        }
+        sum = (sum ?? 0) + value;
+      }
+      return sum;
     };
 
     return {
-      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        valueFormatter: (value) => formatExactInteger(typeof value === 'number' ? value : null)
+      },
       legend: { bottom: 0 },
-      grid: { left: 60, right: 20, top: 20, bottom: 42 },
+      grid: { left: 76, right: 20, top: 20, bottom: 42 },
       xAxis: { type: 'category', data: buckets, axisLabel: { color: '#64748b', fontSize: 11 } },
-      yAxis: { type: 'value', splitLine: { lineStyle: { color: '#eef2f7' } } },
+      yAxis: {
+        type: 'value',
+        splitLine: { lineStyle: { color: '#eef2f7' } },
+        axisLabel: {
+          color: '#64748b',
+          fontSize: 11,
+          formatter: (value: number) => formatTokenAmount(value)
+        }
+      },
       series: [
         {
           name: '缓存读取',
@@ -100,7 +315,15 @@ export const UsagePage: React.FC<UsagePageProps> = ({
         projects={projects}
         models={models}
         onExport={onExport}
+        exportCsvLabel="导出每日 Token 合计 CSV"
+        exportJsonLabel="导出每日 Token 合计 JSON"
       />
+
+      {error && <div className="notice notice-err">{error}。未展示过期结果，请刷新后重试。</div>}
+
+      {loading && !data && !error && <div className="empty-state">加载用量分析中...</div>}
+
+      {data?.dailyTotals && <DailyTotalsPanel dailyTotals={data.dailyTotals} pageResetKey={queryKey} />}
 
       <div className="card" style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
         <label className="filter-group">
@@ -136,8 +359,6 @@ export const UsagePage: React.FC<UsagePageProps> = ({
           </div>
         </div>
       )}
-
-      {loading && !data && <div className="empty-state">加载用量分析中...</div>}
 
       {data && (
         <>

@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { formatBytes } from '../shared/format';
+import { APP_VERSION } from '../shared/constants';
+import { formatBytes, getLocalTimezone } from '../shared/format';
+import { createLatestRequestGate } from '../shared/overviewQueryGate';
+import { withQueryTimezone } from '../shared/queryFilter';
 import type {
+  ExportReportKind,
   OverviewResponse,
   QueryFilter,
   ScanProgressEvent,
@@ -98,6 +102,7 @@ export const App: React.FC = () => {
     status: 'all',
     startUtc: null,
     endUtc: null,
+    timezone: getLocalTimezone(),
     undatedOnly: false,
     search: ''
   });
@@ -118,8 +123,10 @@ export const App: React.FC = () => {
   const [refreshTick, setRefreshTick] = useState(0);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [bridgeReady, setBridgeReady] = useState(() => isDesktopBridgeAvailable());
-  const overviewInFlightRef = useRef(false);
-  const overviewQueuedRef = useRef(false);
+  const overviewGateRef = useRef(createLatestRequestGate());
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  const overviewFilterKeyRef = useRef(JSON.stringify(withQueryTimezone(filter)));
   const refreshTimerRef = useRef<number | null>(null);
 
   const scheduleRefresh = useCallback(() => {
@@ -134,19 +141,19 @@ export const App: React.FC = () => {
 
   const refreshOverview = useCallback(() => {
     if (!bridgeReady) return;
-    if (overviewInFlightRef.current) {
-      overviewQueuedRef.current = true;
-      return;
-    }
-    overviewInFlightRef.current = true;
+    const requestSeq = overviewGateRef.current.next();
+    const requestFilter = withQueryTimezone(filterRef.current);
     setLoadingOverview(true);
     const bridge = getBridge();
     Promise.allSettled([
-      bridge.queryOverview(filter),
+      bridge.queryOverview(requestFilter),
       bridge.queryDiagnostics(),
       bridge.getGlobalPaused()
     ])
       .then(([overviewResult, diagnosticsResult, pausedResult]) => {
+        if (!overviewGateRef.current.isCurrent(requestSeq)) {
+          return;
+        }
         const failures: string[] = [];
         if (overviewResult.status === 'fulfilled' && overviewResult.value && typeof overviewResult.value === 'object') {
           setOverview(overviewResult.value);
@@ -174,14 +181,12 @@ export const App: React.FC = () => {
         setOverviewError(failures.length > 0 ? failures.join('；') : null);
       })
       .finally(() => {
-        overviewInFlightRef.current = false;
-        setLoadingOverview(false);
-        if (overviewQueuedRef.current) {
-          overviewQueuedRef.current = false;
-          refreshOverview();
+        if (!overviewGateRef.current.isCurrent(requestSeq)) {
+          return;
         }
+        setLoadingOverview(false);
       });
-  }, [bridgeReady, filter]);
+  }, [bridgeReady]);
 
   useEffect(() => {
     if (bridgeReady) {
@@ -209,8 +214,14 @@ export const App: React.FC = () => {
   }, [bridgeReady]);
 
   useEffect(() => {
+    const nextFilterKey = JSON.stringify(withQueryTimezone(filter));
+    if (overviewFilterKeyRef.current !== nextFilterKey) {
+      overviewFilterKeyRef.current = nextFilterKey;
+      setOverview(null);
+      setOverviewError(null);
+    }
     refreshOverview();
-  }, [refreshOverview, refreshTick]);
+  }, [filter, refreshOverview, refreshTick]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -256,20 +267,36 @@ export const App: React.FC = () => {
     };
   }, [bridgeReady, scheduleRefresh, showToast]);
 
-  const handleExport = async (format: 'csv' | 'json') => {
+  const handleExport = async (format: 'csv' | 'json', reportKind: ExportReportKind = 'sessions') => {
     try {
-      const picked = await getBridge().pickExportPath(format);
+      const defaultName =
+        reportKind === 'daily_usage'
+          ? `agentlens-daily-usage.${format}`
+          : reportKind === 'tools'
+            ? `agentlens-tools.${format}`
+            : `agentlens-sessions.${format}`;
+      const picked = await getBridge().pickExportPath(format, defaultName);
       if (picked.cancelled || !picked.targetFileToken) return;
       const res = await getBridge().exportReport({
-        filter,
+        filter: withQueryTimezone(filter),
         format,
+        reportKind,
         targetFileToken: picked.targetFileToken
       });
-      showToast(`已导出 ${res.exportedRows} 行脱敏 ${format.toUpperCase()} 至 ${res.outputPathAlias}`);
+      const kindLabel =
+        reportKind === 'daily_usage' ? '每日 Token 合计' : reportKind === 'tools' ? '工具统计' : '会话';
+      const truncatedNote = res.truncated === true ? '。结果已截断，仅包含上限内的记录' : '';
+      showToast(
+        `已导出 ${res.exportedRows} 行${kindLabel}脱敏 ${format.toUpperCase()} 至 ${res.outputPathAlias}${truncatedNote}`
+      );
     } catch (err) {
       showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
+
+  const handleFilterChange = useCallback((next: QueryFilter) => {
+    setFilter(withQueryTimezone(next));
+  }, []);
 
   const handleToggleGlobalPause = async () => {
     const res = await getBridge().setGlobalPaused(!globalPaused);
@@ -379,7 +406,7 @@ export const App: React.FC = () => {
           </div>
           <div className="offline-tag">
             <span>离线模式 · 零遥测</span>
-            <span className="mono">V1.0</span>
+            <span className="mono">V{APP_VERSION}</span>
           </div>
         </div>
       </aside>
@@ -454,15 +481,17 @@ export const App: React.FC = () => {
               data={overview}
               loading={loadingOverview}
               filter={filter}
-              onFilterChange={setFilter}
+              onFilterChange={handleFilterChange}
               onNavigateSessions={(patch, sesId) => {
-                if (patch) setFilter((prev) => ({ ...prev, ...patch }));
+                if (patch) setFilter((prev) => withQueryTimezone({ ...prev, ...patch }));
                 if (sesId) setSelectedSessionId(sesId);
                 setPage('sessions');
               }}
               onNavigateUsage={() => setPage('usage')}
               onNavigateSources={() => setPage('sources')}
-              onExport={handleExport}
+              onExport={(format) => {
+                void handleExport(format, 'sessions');
+              }}
               onRefresh={() => setRefreshTick((t) => t + 1)}
             />
           )}
@@ -470,7 +499,7 @@ export const App: React.FC = () => {
           {page === 'sessions' && (
             <SessionsPage
               filter={filter}
-              onFilterChange={setFilter}
+              onFilterChange={handleFilterChange}
               projects={projects}
               models={models}
               selectedSessionId={selectedSessionId}
@@ -487,7 +516,9 @@ export const App: React.FC = () => {
                 setContextSessionId(sid);
                 setPage('context');
               }}
-              onExport={handleExport}
+              onExport={(format) => {
+                void handleExport(format, 'sessions');
+              }}
               refreshTick={refreshTick}
             />
           )}
@@ -495,11 +526,13 @@ export const App: React.FC = () => {
           {page === 'usage' && (
             <UsagePage
               filter={filter}
-              onFilterChange={setFilter}
+              onFilterChange={handleFilterChange}
               projects={projects}
               models={models}
               onJumpEvidence={(evId) => setGlobalEvidenceEventId(evId)}
-              onExport={handleExport}
+              onExport={(format) => {
+                void handleExport(format, 'daily_usage');
+              }}
               refreshTick={refreshTick}
             />
           )}
@@ -516,10 +549,13 @@ export const App: React.FC = () => {
           {page === 'tools' && (
             <ToolsSkillsPage
               filter={filter}
-              onFilterChange={setFilter}
+              onFilterChange={handleFilterChange}
               projects={projects}
               models={models}
               onJumpEvidence={(evId) => setGlobalEvidenceEventId(evId)}
+              onExport={(format) => {
+                void handleExport(format, 'tools');
+              }}
               refreshTick={refreshTick}
             />
           )}

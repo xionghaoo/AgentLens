@@ -1,6 +1,6 @@
 {
   "name": "agentlens",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "AgentLens — 本地离线 AI Agent 可观测性与上下文分析桌面应用 (Codex / Cursor / Antigravity)",
   "author": "AgentLens",

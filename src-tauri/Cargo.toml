@@ -1,6 +1,6 @@
 [package]
 name = "agentlens"
-version = "1.0.0"
+version = "1.0.1"
 description = "AgentLens — local offline AI Agent observability desktop app"
 authors = ["AgentLens"]
 license = "MIT"

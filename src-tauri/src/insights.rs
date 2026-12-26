@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-const APP_VERSION: &str = "1.0.0";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PREVIEW_BYTES: i64 = 4 * 1024;
 const MAX_PREVIEW_BYTES: i64 = 64 * 1024;
 const ANCHOR_WINDOW_BYTES: i64 = 512;
@@ -939,17 +939,15 @@ fn map_evidence(acc: &EvidenceAcc) -> Value {
 }
 
 fn query_tools_and_skills(db: &Connection, filter: Value) -> Result<Value> {
+    let filter = crate::metrics::normalize_filter_json(&filter);
     let mut clauses = vec!["1 = 1".to_string()];
     let mut sql_params: Vec<String> = Vec::new();
     push_filter_clause(&mut clauses, &mut sql_params, &filter, "tc.source_id");
-    if let Some(start) = json_opt_str(&filter, &["startUtc", "start_utc"]) {
-        clauses.push("(COALESCE(tc.begin_time_utc, tc.end_time_utc) IS NULL OR COALESCE(tc.begin_time_utc, tc.end_time_utc) >= ?)".to_string());
-        sql_params.push(start);
+    if let Some(model) = filter_field(&filter, &["model"]) {
+        clauses.push("s.model = ?".to_string());
+        sql_params.push(model);
     }
-    if let Some(end) = json_opt_str(&filter, &["endUtc", "end_utc"]) {
-        clauses.push("(COALESCE(tc.begin_time_utc, tc.end_time_utc) IS NULL OR COALESCE(tc.begin_time_utc, tc.end_time_utc) < ?)".to_string());
-        sql_params.push(end);
-    }
+    push_tool_time_filter(&mut clauses, &mut sql_params, &filter);
     let where_sql = clauses.join(" AND ");
     let sql = format!(
         "SELECT tc.id, tc.tool, tc.server, tc.is_mcp, src.agent, s.project_key,
@@ -2112,35 +2110,67 @@ fn load_redacted_preview(
     }))
 }
 
+fn push_tool_time_filter(clauses: &mut Vec<String>, params_out: &mut Vec<String>, filter: &Value) {
+    let undated_only = json_bool(filter, &["undatedOnly", "undated_only"], false);
+    if undated_only {
+        clauses.push("COALESCE(tc.begin_time_utc, tc.end_time_utc) IS NULL".to_string());
+        return;
+    }
+    let include_undated = json_bool(filter, &["includeUndated", "include_undated"], false);
+    if let Some(start) = json_opt_str(filter, &["startUtc", "start_utc"]) {
+        if include_undated {
+            clauses.push(
+                "(COALESCE(tc.begin_time_utc, tc.end_time_utc) IS NULL OR COALESCE(tc.begin_time_utc, tc.end_time_utc) >= ?)"
+                    .to_string(),
+            );
+        } else {
+            clauses.push("COALESCE(tc.begin_time_utc, tc.end_time_utc) >= ?".to_string());
+        }
+        params_out.push(start);
+    }
+    if let Some(end) = json_opt_str(filter, &["endUtc", "end_utc"]) {
+        if include_undated {
+            clauses.push(
+                "(COALESCE(tc.begin_time_utc, tc.end_time_utc) IS NULL OR COALESCE(tc.begin_time_utc, tc.end_time_utc) < ?)"
+                    .to_string(),
+            );
+        } else {
+            clauses.push("COALESCE(tc.begin_time_utc, tc.end_time_utc) < ?".to_string());
+        }
+        params_out.push(end);
+    }
+}
+
 fn session_filter_sql(filter: &Value) -> (String, Vec<String>) {
+    let filter = crate::metrics::normalize_filter_json(filter);
     let mut clauses = vec!["1 = 1".to_string()];
     let mut params_out: Vec<String> = Vec::new();
-    if let Some(agent) = filter_field(filter, &["agent"]) {
+    if let Some(agent) = filter_field(&filter, &["agent"]) {
         clauses.push("src.agent = ?".to_string());
         params_out.push(agent);
     }
-    if let Some(source_id) = filter_field(filter, &["sourceId", "source_id"]) {
+    if let Some(source_id) = filter_field(&filter, &["sourceId", "source_id"]) {
         clauses.push("s.source_id = ?".to_string());
         params_out.push(source_id);
     }
-    if let Some(project_key) = filter_field(filter, &["projectKey", "project_key"]) {
+    if let Some(project_key) = filter_field(&filter, &["projectKey", "project_key"]) {
         clauses.push("s.project_key = ?".to_string());
         params_out.push(project_key);
     }
-    if let Some(model) = filter_field(filter, &["model"]) {
+    if let Some(model) = filter_field(&filter, &["model"]) {
         clauses.push("s.model = ?".to_string());
         params_out.push(model);
     }
-    if let Some(status) = filter_field(filter, &["status"]) {
+    if let Some(status) = filter_field(&filter, &["status"]) {
         clauses.push("s.status = ?".to_string());
         params_out.push(status);
     }
-    let undated_only = json_bool(filter, &["undatedOnly", "undated_only"], false);
+    let undated_only = json_bool(&filter, &["undatedOnly", "undated_only"], false);
     if undated_only {
         clauses.push("s.start_utc IS NULL".to_string());
     } else {
-        let include_undated = json_bool(filter, &["includeUndated", "include_undated"], false);
-        if let Some(start) = json_opt_str(filter, &["startUtc", "start_utc"]) {
+        let include_undated = json_bool(&filter, &["includeUndated", "include_undated"], false);
+        if let Some(start) = json_opt_str(&filter, &["startUtc", "start_utc"]) {
             if include_undated {
                 clauses.push("(s.end_utc IS NULL OR s.end_utc >= ?)".to_string());
             } else {
@@ -2148,7 +2178,7 @@ fn session_filter_sql(filter: &Value) -> (String, Vec<String>) {
             }
             params_out.push(start);
         }
-        if let Some(end) = json_opt_str(filter, &["endUtc", "end_utc"]) {
+        if let Some(end) = json_opt_str(&filter, &["endUtc", "end_utc"]) {
             if include_undated {
                 clauses.push("(s.start_utc IS NULL OR s.start_utc < ?)".to_string());
             } else {
@@ -2157,7 +2187,7 @@ fn session_filter_sql(filter: &Value) -> (String, Vec<String>) {
             params_out.push(end);
         }
     }
-    if let Some(search) = json_opt_str(filter, &["search"]) {
+    if let Some(search) = json_opt_str(&filter, &["search"]) {
         let trimmed = search.trim();
         if !trimmed.is_empty() {
             let like = format!("%{trimmed}%");
@@ -2293,9 +2323,310 @@ fn output_alias(path: &Path) -> String {
         .unwrap_or_else(|| "export".to_string())
 }
 
-fn export_filtered_report(db: &Connection, req: &Value, path: &Path) -> Result<Value> {
-    let filter = extract_filter(req);
+fn report_kind(req: &Value) -> String {
+    json_str_or(req, &["reportKind", "report_kind"], "sessions")
+}
+
+fn export_format(req: &Value) -> String {
     let format = json_str_or(req, &["format"], "json");
+    if format == "csv" {
+        "csv".to_string()
+    } else {
+        "json".to_string()
+    }
+}
+
+fn write_export_rows(
+    path: &Path,
+    format: &str,
+    report_kind: &str,
+    timezone: &str,
+    generated_at: &str,
+    headers: &[&str],
+    rows: &[Value],
+    truncated: bool,
+    missing: &Value,
+) -> Result<()> {
+    if format == "csv" {
+        let mut lines = vec![headers.join(",")];
+        for row in rows {
+            let cells: Vec<String> = headers.iter().map(|h| escape_csv_cell(&row[*h])).collect();
+            lines.push(cells.join(","));
+        }
+        write_authorized_file(path, &(lines.join("\r\n") + "\r\n"))?;
+        return Ok(());
+    }
+    let payload = json!({
+        "schema": "agentlens-export-v1",
+        "reportKind": report_kind,
+        "generatedAtUtc": generated_at,
+        "timezone": timezone,
+        "redactionPolicy": REDACTION_POLICY,
+        "exportedRows": rows.len(),
+        "truncated": truncated,
+        "missingFieldStats": missing,
+        "rows": rows
+    });
+    write_authorized_file(path, &serde_json::to_string_pretty(&payload)?)?;
+    Ok(())
+}
+
+fn export_result(
+    path: &Path,
+    format: &str,
+    report_kind: &str,
+    timezone: &str,
+    generated_at: &str,
+    exported_rows: usize,
+    truncated: bool,
+    missing: Value,
+) -> Value {
+    json!({
+        "exportedRows": exported_rows,
+        "format": format,
+        "reportKind": report_kind,
+        "outputPathAlias": output_alias(path),
+        "redactionPolicy": REDACTION_POLICY,
+        "timezone": timezone,
+        "missingFieldStats": missing,
+        "generatedAtUtc": generated_at,
+        "truncated": truncated
+    })
+}
+
+fn cap_export_rows(rows: &mut Vec<Value>) -> bool {
+    if rows.len() > EXPORT_MAX_ROWS {
+        rows.truncate(EXPORT_MAX_ROWS);
+        true
+    } else {
+        false
+    }
+}
+
+fn export_filtered_report(db: &mut Connection, req: &Value, path: &Path) -> Result<Value> {
+    let kind = report_kind(req);
+    match kind.as_str() {
+        "daily_usage" => export_daily_usage_report(db, req, path),
+        "tools" => export_tools_report(db, req, path),
+        _ => export_sessions_report(db, req, path),
+    }
+}
+
+fn export_daily_usage_report(db: &mut Connection, req: &Value, path: &Path) -> Result<Value> {
+    let filter = crate::metrics::normalize_filter_json(&extract_filter(req));
+    let format = export_format(req);
+    let generated_at = now_utc();
+    let usage = crate::metrics::handle(
+        db,
+        "query_usage",
+        &json!({
+            "filter": filter,
+            "granularity": "day",
+            "groupBy": "agent"
+        }),
+    )?;
+    let timezone = usage
+        .get("timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("UTC")
+        .to_string();
+    let daily = usage.get("dailyTotals").cloned().unwrap_or_else(|| json!({}));
+    let mut rows = Vec::new();
+    if let Some(days) = daily.get("days").and_then(Value::as_array) {
+        for day in days {
+            rows.push(json!({
+                "date": day.get("date").cloned().unwrap_or(Value::Null),
+                "input": day.get("input").cloned().unwrap_or(Value::Null),
+                "output": day.get("output").cloned().unwrap_or(Value::Null),
+                "total": day.get("total").cloned().unwrap_or(Value::Null),
+                "recordCount": day.get("recordCount").cloned().unwrap_or(json!(0))
+            }));
+        }
+    }
+    let truncated = cap_export_rows(&mut rows);
+    let missing = daily.get("excluded").cloned().unwrap_or_else(|| json!({}));
+    let headers = ["date", "input", "output", "total", "recordCount"];
+    write_export_rows(
+        path,
+        &format,
+        "daily_usage",
+        &timezone,
+        &generated_at,
+        &headers,
+        &rows,
+        truncated,
+        &missing,
+    )?;
+    Ok(export_result(
+        path,
+        &format,
+        "daily_usage",
+        &timezone,
+        &generated_at,
+        rows.len(),
+        truncated,
+        missing,
+    ))
+}
+
+fn export_tools_report(db: &Connection, req: &Value, path: &Path) -> Result<Value> {
+    let filter = crate::metrics::normalize_filter_json(&extract_filter(req));
+    let format = export_format(req);
+    let timezone = json_opt_str(&filter, &["timezone"]).unwrap_or_else(detect_local_timezone);
+    let generated_at = now_utc();
+    let detail = json_bool(req, &["toolDetail", "tool_detail"], false)
+        || json_str_or(req, &["toolsMode", "tools_mode"], "stats") == "calls";
+    let (mut rows, headers): (Vec<Value>, Vec<&str>) = if detail {
+        (
+            list_filtered_tool_call_rows(db, &filter)?,
+            vec![
+                "call_id",
+                "session_id",
+                "tool",
+                "server",
+                "is_mcp",
+                "agent",
+                "project_alias",
+                "status",
+                "duration_ms",
+                "result_length",
+                "begin_time_utc",
+                "end_time_utc",
+                "link_level",
+            ],
+        )
+    } else {
+        (
+            list_filtered_tool_stat_rows(db, &filter)?,
+            vec![
+                "tool",
+                "server",
+                "is_mcp",
+                "agent",
+                "project_alias",
+                "total_calls",
+                "success_count",
+                "failure_count",
+                "cancelled_count",
+                "unknown_count",
+                "orphan_count",
+                "median_duration_ms",
+                "p95_duration_ms",
+                "avg_result_length",
+                "max_result_length",
+            ],
+        )
+    };
+    let truncated = cap_export_rows(&mut rows);
+    let missing = json!({});
+    write_export_rows(
+        path,
+        &format,
+        "tools",
+        &timezone,
+        &generated_at,
+        &headers,
+        &rows,
+        truncated,
+        &missing,
+    )?;
+    Ok(export_result(
+        path,
+        &format,
+        "tools",
+        &timezone,
+        &generated_at,
+        rows.len(),
+        truncated,
+        missing,
+    ))
+}
+
+fn list_filtered_tool_stat_rows(db: &Connection, filter: &Value) -> Result<Vec<Value>> {
+    let tools = query_tools_and_skills(db, filter.clone())?;
+    let mut rows = Vec::new();
+    for key in ["mcpTools", "shellAndBuiltinTools"] {
+        if let Some(items) = tools.get(key).and_then(Value::as_array) {
+            for item in items {
+                rows.push(json!({
+                    "tool": item.get("tool").cloned().unwrap_or(json!("")),
+                    "server": item.get("server").cloned().unwrap_or(json!("")),
+                    "is_mcp": item.get("isMcp").cloned().unwrap_or(json!(false)),
+                    "agent": item.get("agent").cloned().unwrap_or(json!("")),
+                    "project_alias": item.get("projectKey").cloned().unwrap_or(json!("")),
+                    "total_calls": item.get("totalCalls").cloned().unwrap_or(json!(0)),
+                    "success_count": item.get("successCount").cloned().unwrap_or(json!(0)),
+                    "failure_count": item.get("failureCount").cloned().unwrap_or(json!(0)),
+                    "cancelled_count": item.get("cancelledCount").cloned().unwrap_or(json!(0)),
+                    "unknown_count": item.get("unknownCount").cloned().unwrap_or(json!(0)),
+                    "orphan_count": item.get("orphanCount").cloned().unwrap_or(json!(0)),
+                    "median_duration_ms": empty_to_blank(item.get("medianDurationMs").unwrap_or(&Value::Null)),
+                    "p95_duration_ms": empty_to_blank(item.get("p95DurationMs").unwrap_or(&Value::Null)),
+                    "avg_result_length": empty_to_blank(item.get("avgResultLength").unwrap_or(&Value::Null)),
+                    "max_result_length": empty_to_blank(item.get("maxResultLength").unwrap_or(&Value::Null))
+                }));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn list_filtered_tool_call_rows(db: &Connection, filter: &Value) -> Result<Vec<Value>> {
+    let mut clauses = vec!["1 = 1".to_string()];
+    let mut sql_params: Vec<String> = Vec::new();
+    push_filter_clause(&mut clauses, &mut sql_params, filter, "tc.source_id");
+    if let Some(model) = filter_field(filter, &["model"]) {
+        clauses.push("s.model = ?".to_string());
+        sql_params.push(model);
+    }
+    push_tool_time_filter(&mut clauses, &mut sql_params, filter);
+    let sql = format!(
+        "SELECT tc.id, tc.session_id, tc.tool, tc.server, tc.is_mcp, src.agent, s.project_key,
+                tc.status, tc.duration_ms, tc.result_length, tc.begin_time_utc, tc.end_time_utc, tc.link_level
+         FROM tool_calls tc
+         JOIN sessions s ON s.id = tc.session_id
+         JOIN sources src ON src.id = tc.source_id
+         WHERE {}
+         ORDER BY COALESCE(tc.begin_time_utc, tc.end_time_utc) DESC, tc.id ASC
+         LIMIT {}",
+        clauses.join(" AND "),
+        EXPORT_MAX_ROWS + 1
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let binds = bind_text_params(&sql_params);
+    let rows = stmt.query_map(binds.as_slice(), |row| {
+        Ok(json!({
+            "call_id": row.get::<_, String>(0)?,
+            "session_id": row.get::<_, String>(1)?,
+            "tool": redact_diagnostic_string(&row.get::<_, String>(2)?),
+            "server": row_opt_string(row, 3)?.map(|s| redact_diagnostic_string(&s)).unwrap_or_default(),
+            "is_mcp": row_i64(row, 4)? != 0,
+            "agent": row.get::<_, String>(5)?,
+            "project_alias": row_opt_string(row, 6)?.map(|s| redact_diagnostic_string(&s)).unwrap_or_default(),
+            "status": row.get::<_, String>(7)?,
+            "duration_ms": match row_opt_i64(row, 8)? {
+                Some(value) => json!(value),
+                None => json!(""),
+            },
+            "result_length": match row_opt_i64(row, 9)? {
+                Some(value) => json!(value),
+                None => json!(""),
+            },
+            "begin_time_utc": row_opt_string(row, 10)?.unwrap_or_default(),
+            "end_time_utc": row_opt_string(row, 11)?.unwrap_or_default(),
+            "link_level": row.get::<_, String>(12)?
+        }))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn export_sessions_report(db: &Connection, req: &Value, path: &Path) -> Result<Value> {
+    let filter = crate::metrics::normalize_filter_json(&extract_filter(req));
+    let format = export_format(req);
     let timezone = json_opt_str(&filter, &["timezone"]).unwrap_or_else(detect_local_timezone);
     let generated_at = now_utc();
     let total = count_sessions(db, &filter)?;
@@ -2306,10 +2637,12 @@ fn export_filtered_report(db: &Connection, req: &Value, path: &Path) -> Result<V
         let page_len = page.len();
         all_sessions.extend(page);
         offset += page_len as i64;
-        if page_len == 0 || all_sessions.len() >= EXPORT_MAX_ROWS || offset >= total {
+        if page_len == 0 || all_sessions.len() > EXPORT_MAX_ROWS || offset >= total {
             break;
         }
     }
+    let matched_total = total.max(0) as usize;
+    let truncated = matched_total > EXPORT_MAX_ROWS || all_sessions.len() > EXPORT_MAX_ROWS;
     if all_sessions.len() > EXPORT_MAX_ROWS {
         all_sessions.truncate(EXPORT_MAX_ROWS);
     }
@@ -2398,34 +2731,27 @@ fn export_filtered_report(db: &Connection, req: &Value, path: &Path) -> Result<V
         "has_compaction",
         "has_truncation",
     ];
-    if format == "csv" {
-        let mut lines = vec![headers.join(",")];
-        for row in &safe_rows {
-            let cells: Vec<String> = headers.iter().map(|h| escape_csv_cell(&row[*h])).collect();
-            lines.push(cells.join(","));
-        }
-        write_authorized_file(path, &(lines.join("\r\n") + "\r\n"))?;
-    } else {
-        let payload = json!({
-            "schema": "agentlens-export-v1",
-            "generatedAtUtc": generated_at,
-            "timezone": timezone,
-            "redactionPolicy": REDACTION_POLICY,
-            "exportedRows": safe_rows.len(),
-            "missingFieldStats": missing,
-            "rows": safe_rows
-        });
-        write_authorized_file(path, &serde_json::to_string_pretty(&payload)?)?;
-    }
-    Ok(json!({
-        "exportedRows": all_sessions.len(),
-        "format": if format == "csv" { "csv" } else { "json" },
-        "outputPathAlias": output_alias(path),
-        "redactionPolicy": REDACTION_POLICY,
-        "timezone": timezone,
-        "missingFieldStats": missing,
-        "generatedAtUtc": generated_at
-    }))
+    write_export_rows(
+        path,
+        &format,
+        "sessions",
+        &timezone,
+        &generated_at,
+        &headers,
+        &safe_rows,
+        truncated,
+        &missing,
+    )?;
+    Ok(export_result(
+        path,
+        &format,
+        "sessions",
+        &timezone,
+        &generated_at,
+        safe_rows.len(),
+        truncated,
+        missing,
+    ))
 }
 
 fn platform_name() -> &'static str {

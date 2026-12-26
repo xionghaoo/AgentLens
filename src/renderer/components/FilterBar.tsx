@@ -1,4 +1,6 @@
 import React from 'react';
+import { getLocalTimezone } from '../../shared/format';
+import { localInclusiveDaysToUtcRange, utcRangeToLocalDayInputs } from '../../shared/localDay';
 import type { AgentType, QueryFilter } from '../../shared/types';
 
 interface FilterBarProps {
@@ -8,6 +10,12 @@ interface FilterBarProps {
   models: string[];
   showSearch?: boolean;
   onExport?: (format: 'csv' | 'json') => void;
+  exportCsvLabel?: string;
+  exportJsonLabel?: string;
+}
+
+function resolveBarTimezone(filter: QueryFilter): string {
+  return filter.timezone?.trim() || getLocalTimezone();
 }
 
 export const FilterBar: React.FC<FilterBarProps> = ({
@@ -16,9 +24,31 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   projects,
   models,
   showSearch = false,
-  onExport
+  onExport,
+  exportCsvLabel = '导出会话脱敏 CSV',
+  exportJsonLabel = '导出会话脱敏 JSON'
 }) => {
-  const update = (patch: Partial<QueryFilter>) => onChange({ ...filter, ...patch });
+  const timezone = resolveBarTimezone(filter);
+  const dayInputs = utcRangeToLocalDayInputs(filter.startUtc, filter.endUtc, timezone);
+  const update = (patch: Partial<QueryFilter>) => onChange({ ...filter, timezone, ...patch });
+
+  const applyStartDay = (dayKey: string) => {
+    const range = localInclusiveDaysToUtcRange(dayKey || null, dayInputs.endDay || null, timezone);
+    update({
+      startUtc: range.startUtc,
+      endUtc: dayInputs.endDay ? range.endUtc : filter.endUtc,
+      undatedOnly: false
+    });
+  };
+
+  const applyEndDay = (dayKey: string) => {
+    const range = localInclusiveDaysToUtcRange(dayInputs.startDay || null, dayKey || null, timezone);
+    update({
+      startUtc: dayInputs.startDay ? range.startUtc : filter.startUtc,
+      endUtc: range.endUtc,
+      undatedOnly: false
+    });
+  };
 
   return (
     <div className="filter-bar">
@@ -73,25 +103,15 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         <input
           type="date"
           className="input"
-          value={filter.startUtc ? filter.startUtc.slice(0, 10) : ''}
-          onChange={(e) =>
-            update({
-              startUtc: e.target.value ? `${e.target.value}T00:00:00.000Z` : null,
-              undatedOnly: false
-            })
-          }
+          value={dayInputs.startDay}
+          onChange={(e) => applyStartDay(e.target.value)}
         />
         <span>至</span>
         <input
           type="date"
           className="input"
-          value={filter.endUtc ? filter.endUtc.slice(0, 10) : ''}
-          onChange={(e) =>
-            update({
-              endUtc: e.target.value ? `${e.target.value}T23:59:59.999Z` : null,
-              undatedOnly: false
-            })
-          }
+          value={dayInputs.endDay}
+          onChange={(e) => applyEndDay(e.target.value)}
         />
       </label>
 
@@ -132,6 +152,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               status: 'all',
               startUtc: null,
               endUtc: null,
+              timezone,
               undatedOnly: false,
               search: ''
             })
@@ -142,10 +163,10 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         {onExport && (
           <>
             <button className="btn btn-sm" onClick={() => onExport('csv')}>
-              导出脱敏 CSV
+              {exportCsvLabel}
             </button>
             <button className="btn btn-sm" onClick={() => onExport('json')}>
-              导出脱敏 JSON
+              {exportJsonLabel}
             </button>
           </>
         )}

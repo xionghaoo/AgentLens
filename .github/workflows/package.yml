@@ -214,6 +214,46 @@ jobs:
           cp "${installer}" "artifacts/${filename}"
           echo "path=artifacts/${filename}" >> "${GITHUB_OUTPUT}"
 
+      - name: Verify universal DMG payload
+        env:
+          DMG_PATH: ${{ steps.collect.outputs.path }}
+        run: |
+          set -euo pipefail
+          if [[ ! -s "${DMG_PATH}" ]]; then
+            echo "DMG to verify is missing or empty: ${DMG_PATH}"
+            exit 1
+          fi
+          mountpoint="$(mktemp -d "${RUNNER_TEMP}/agentlens-dmg-mount.XXXXXX")"
+          detach_dmg() {
+            if [[ -n "${mountpoint:-}" ]]; then
+              hdiutil detach "${mountpoint}" >/dev/null 2>&1 || true
+              rmdir "${mountpoint}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap detach_dmg EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "${mountpoint}" "${DMG_PATH}"
+          shopt -s nullglob
+          apps=("${mountpoint}"/*.app)
+          if [[ "${#apps[@]}" -ne 1 || ! -d "${apps[0]}" ]]; then
+            echo "Expected exactly one .app inside the DMG, found ${#apps[@]}."
+            printf '%s\n' "${apps[@]:-}"
+            exit 1
+          fi
+          binaries=("${apps[0]}/Contents/MacOS/"*)
+          if [[ "${#binaries[@]}" -ne 1 || ! -f "${binaries[0]}" ]]; then
+            echo "Expected exactly one macOS main binary inside the DMG, found ${#binaries[@]}."
+            printf '%s\n' "${binaries[@]:-}"
+            exit 1
+          fi
+          echo "DMG main binary architectures:"
+          lipo "${binaries[0]}" -archs
+          lipo "${binaries[0]}" -verify_arch x86_64 arm64
+          hdiutil detach "${mountpoint}"
+          trap - EXIT
+          if [[ -d "${mountpoint}" ]]; then
+            rmdir "${mountpoint}"
+          fi
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
@@ -288,6 +328,7 @@ jobs:
             echo "Release ${TAG_NAME} already exists; refusing to overwrite."
             exit 1
           fi
+          notes="本次发布提供 macOS 原生 ARM64/Intel 通用包、Windows x64 安装包与 SHA256SUMS.txt。未做正式签名与公证。"
           args=(
             release create "${TAG_NAME}"
             dist/*.exe
@@ -296,6 +337,7 @@ jobs:
             --verify-tag
             --title "${TAG_NAME}"
             --generate-notes
+            --notes "${notes}"
           )
           if [[ "${PRERELEASE}" == "true" ]]; then
             args+=(--prerelease --latest=false)

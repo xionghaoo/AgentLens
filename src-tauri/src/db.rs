@@ -1,10 +1,14 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[cfg(test)]
+static FORCE_BACKUP_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 const MIGRATION_1_NAME: &str = "initial_agentlens_schema";
 const MIGRATION_2_NAME: &str = "perf_indexes_v2";
@@ -454,7 +458,7 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    backup_before_migrate(path, !applied.is_empty())?;
+    backup_before_migrate(conn, path, !applied.is_empty())?;
     for migration in pending {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(migration.sql)?;
@@ -467,7 +471,72 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn backup_before_migrate(path: &Path, has_applied: bool) -> Result<()> {
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn remove_sqlite_file_set(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(sqlite_sidecar_path(path, "-wal"));
+    let _ = fs::remove_file(sqlite_sidecar_path(path, "-shm"));
+    let _ = fs::remove_file(sqlite_sidecar_path(path, "-journal"));
+}
+
+fn backup_file_stem(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agentlens.db")
+        .to_string()
+}
+
+fn sqlite_path_literal(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn verify_backup_quick_check(backup_path: &Path) -> Result<()> {
+    let backup_conn = Connection::open_with_flags(
+        backup_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("无法打开迁移备份: {}", backup_path.display()))?;
+    let mut stmt = backup_conn.prepare("PRAGMA quick_check;")?;
+    let mut rows = stmt.query([])?;
+    let mut saw_row = false;
+    while let Some(row) = rows.next()? {
+        saw_row = true;
+        let value: String = row.get(0)?;
+        if !value.eq_ignore_ascii_case("ok") {
+            bail!("迁移备份 quick_check 失败: {}", value);
+        }
+    }
+    if !saw_row {
+        bail!("迁移备份 quick_check 未返回结果");
+    }
+    Ok(())
+}
+
+fn write_consistent_sqlite_backup(conn: &Connection, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        remove_sqlite_file_set(dest);
+    }
+    #[cfg(test)]
+    if FORCE_BACKUP_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
+        fs::write(dest, b"incomplete-backup").with_context(|| {
+            format!("无法写入测试用残缺备份: {}", dest.display())
+        })?;
+        bail!("迁移备份失败: 测试注入的备份错误");
+    }
+    let dest_literal = sqlite_path_literal(dest);
+    let escaped = dest_literal.replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{}';", escaped))
+        .with_context(|| format!("SQLite 一致性备份失败: {}", dest.display()))?;
+    verify_backup_quick_check(dest)?;
+    Ok(())
+}
+
+fn backup_before_migrate(conn: &Connection, path: &Path, has_applied: bool) -> Result<()> {
     if path.as_os_str() == ":memory:" || !has_applied {
         return Ok(());
     }
@@ -479,13 +548,35 @@ fn backup_before_migrate(path: &Path, has_applied: bool) -> Result<()> {
         return Ok(());
     }
     let backup_path = path.with_file_name(format!(
-        "{}.bak-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("agentlens.db"),
-        Utc::now().timestamp_millis()
+        "{}.bak-{}-{}",
+        backup_file_stem(path),
+        Utc::now().timestamp_millis(),
+        Uuid::new_v4()
     ));
-    let _ = fs::copy(path, backup_path);
+    let tmp_path = path.with_file_name(format!(
+        "{}.tmp",
+        backup_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("agentlens.db.bak.tmp")
+    ));
+    let backup_result = (|| -> Result<()> {
+        write_consistent_sqlite_backup(conn, &tmp_path)?;
+        fs::rename(&tmp_path, &backup_path).with_context(|| {
+            format!(
+                "无法完成迁移备份重命名: {} -> {}",
+                tmp_path.display(),
+                backup_path.display()
+            )
+        })?;
+        verify_backup_quick_check(&backup_path)?;
+        Ok(())
+    })();
+    if let Err(err) = backup_result {
+        remove_sqlite_file_set(&tmp_path);
+        remove_sqlite_file_set(&backup_path);
+        return Err(err).context("迁移前备份失败，已停止迁移且未改动用户数据");
+    }
     Ok(())
 }
 
@@ -533,4 +624,199 @@ fn generate_random_key_hex(byte_len: usize) -> String {
 
 fn now_utc() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        backup_before_migrate, migrate, sqlite_sidecar_path, FORCE_BACKUP_FAILURE,
+    };
+    use rusqlite::Connection;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use uuid::Uuid;
+
+    fn backup_test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentlens-{}-{}", prefix, Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn list_backup_files(db_path: &Path) -> Vec<PathBuf> {
+        let parent = db_path.parent().expect("parent");
+        let prefix = format!(
+            "{}.bak-",
+            db_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("agentlens.db")
+        );
+        let mut files = Vec::new();
+        for entry in fs::read_dir(parent).expect("read dir").flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix) {
+                files.push(entry.path());
+            }
+        }
+        files
+    }
+
+    fn reset_backup_flag() {
+        FORCE_BACKUP_FAILURE.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn consistent_backup_includes_uncheckpointed_wal_rows() {
+        let _guard = backup_test_lock();
+        reset_backup_flag();
+        let dir = temp_dir("wal-backup");
+        let db_path = dir.join("agentlens.db");
+        let conn = Connection::open(&db_path).expect("open wal db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE wal_probe (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO wal_probe (value) VALUES ('from-wal');",
+        )
+        .expect("seed wal");
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        assert!(wal_path.exists(), "WAL file should exist before backup");
+        assert!(
+            fs::metadata(&wal_path).expect("wal metadata").len() > 0,
+            "WAL should contain uncheckpointed pages"
+        );
+
+        backup_before_migrate(&conn, &db_path, true).expect("consistent backup");
+        let backups: Vec<PathBuf> = list_backup_files(&db_path)
+            .into_iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext != "tmp")
+                    .unwrap_or(true)
+                    && !path.to_string_lossy().contains(".tmp")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let backup_conn = Connection::open(&backups[0]).expect("open backup");
+        let value: String = backup_conn
+            .query_row("SELECT value FROM wal_probe WHERE id = 1", [], |row| row.get(0))
+            .expect("wal row in backup");
+        assert_eq!(value, "from-wal");
+        let check: String = backup_conn
+            .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+            .expect("quick_check");
+        assert_eq!(check, "ok");
+        let source_value: String = conn
+            .query_row("SELECT value FROM wal_probe WHERE id = 1", [], |row| row.get(0))
+            .expect("source row");
+        assert_eq!(source_value, "from-wal");
+        drop(backup_conn);
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_failure_blocks_migration_and_cleans_incomplete_backup() {
+        let _guard = backup_test_lock();
+        reset_backup_flag();
+        let dir = temp_dir("backup-block");
+        let db_path = dir.join("agentlens.db");
+        {
+            let conn = crate::db::open(&db_path).expect("init db");
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value, updated_utc) VALUES ('marker', 'keep-me', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("marker");
+            conn.execute("DELETE FROM schema_migrations WHERE version = 3", [])
+                .expect("rewind migration");
+        }
+        let conn = Connection::open(&db_path).expect("reopen");
+        FORCE_BACKUP_FAILURE.store(true, Ordering::SeqCst);
+        let err = migrate(&conn, &db_path).expect_err("backup failure must stop migration");
+        let message = format!("{:#}", err);
+        assert!(message.contains("迁移前备份失败") || message.contains("迁移备份失败"));
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migration count");
+        assert_eq!(applied, 0);
+        let marker: String = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'marker'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("marker");
+        assert_eq!(marker, "keep-me");
+        let leftovers = list_backup_files(&db_path);
+        assert!(
+            leftovers.is_empty(),
+            "incomplete backups must be removed: {:?}",
+            leftovers
+        );
+        reset_backup_flag();
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_failure_leaves_existing_same_prefix_temp_files_untouched() {
+        let _guard = backup_test_lock();
+        reset_backup_flag();
+        let dir = temp_dir("backup-preserve-tmp");
+        let db_path = dir.join("agentlens.db");
+        {
+            let conn = crate::db::open(&db_path).expect("init db");
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value, updated_utc) VALUES ('marker', 'keep-me', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .expect("marker");
+            conn.execute("DELETE FROM schema_migrations WHERE version = 3", [])
+                .expect("rewind migration");
+        }
+        let foreign_tmp = dir.join("agentlens.db.bak-existing-other.tmp");
+        let foreign_tmp_wal = sqlite_sidecar_path(&foreign_tmp, "-wal");
+        fs::write(&foreign_tmp, b"other-process-tmp").expect("seed foreign tmp");
+        fs::write(&foreign_tmp_wal, b"other-process-tmp-wal").expect("seed foreign tmp wal");
+        let conn = Connection::open(&db_path).expect("reopen");
+        FORCE_BACKUP_FAILURE.store(true, Ordering::SeqCst);
+        let err = migrate(&conn, &db_path).expect_err("backup failure must stop migration");
+        let message = format!("{:#}", err);
+        assert!(message.contains("迁移前备份失败") || message.contains("迁移备份失败"));
+        assert_eq!(
+            fs::read(&foreign_tmp).expect("foreign tmp remains"),
+            b"other-process-tmp"
+        );
+        assert_eq!(
+            fs::read(&foreign_tmp_wal).expect("foreign tmp wal remains"),
+            b"other-process-tmp-wal"
+        );
+        let leftovers: Vec<PathBuf> = list_backup_files(&db_path)
+            .into_iter()
+            .filter(|path| path != &foreign_tmp && path != &foreign_tmp_wal)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "only this attempt's incomplete backups must be removed: {:?}",
+            leftovers
+        );
+        reset_backup_flag();
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

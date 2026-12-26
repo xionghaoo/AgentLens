@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use chrono::{Datelike, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{Datelike, Duration, LocalResult, NaiveDate, SecondsFormat, TimeZone, Utc};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
@@ -1282,6 +1282,14 @@ fn query_usage(db: &Connection, p: &Value) -> Result<Value> {
         })
         .collect();
 
+    let daily_totals = query_daily_token_totals(
+        db,
+        &where_sql,
+        &params,
+        filter_needs_session_join,
+        &timezone,
+    )?;
+
     Ok(json!({
         "granularity": granularity,
         "timezone": timezone,
@@ -1289,8 +1297,225 @@ fn query_usage(db: &Connection, p: &Value) -> Result<Value> {
         "series": series_json,
         "antigravityRawSteps": antigravity_raw_steps,
         "cursorCliSeparateRecords": cursor_cli_separate_records,
-        "warnings": warnings
+        "warnings": warnings,
+        "dailyTotals": daily_totals
     }))
+}
+
+const DAILY_TOTALS_FORMULA: &str =
+    "逐条合计 total_input_value + output_raw；输入已含缓存，不再叠加 cache_read_raw / cache_write_raw / reasoning_raw";
+
+struct DailyTokenAcc {
+    input: i128,
+    output: i128,
+    record_count: i64,
+}
+
+struct DailyTokenTotals {
+    today_date: String,
+    days: Vec<(String, DailyTokenAcc)>,
+    excluded_incomparable: i64,
+    excluded_snapshot_or_cumulative: i64,
+    excluded_undated: i64,
+    excluded_missing_fields: i64,
+}
+
+fn query_daily_token_totals(
+    db: &Connection,
+    where_sql: &str,
+    params: &[SqlValue],
+    needs_session_join: bool,
+    timezone: &str,
+) -> Result<Value> {
+    let sql = format!(
+        "SELECT uf.time_utc, uf.total_input_value, uf.output_raw, uf.scope, uf.mode, uf.semantics, src.agent
+         FROM usage_facts uf
+         JOIN sources src ON src.id = uf.source_id
+         {}
+         WHERE {where_sql} AND uf.counted = 1",
+        if needs_session_join {
+            "JOIN sessions s ON s.id = uf.session_id"
+        } else {
+            ""
+        }
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+        Ok((
+            row_opt_string(row, 0)?,
+            row_i64(row, 1)?,
+            row_i64(row, 2)?,
+            row_string(row, 3)?,
+            row_string(row, 4)?,
+            row_string(row, 5)?,
+            row_string(row, 6)?,
+        ))
+    })?;
+
+    let mut day_map: HashMap<String, DailyTokenAcc> = HashMap::new();
+    let mut excluded_incomparable: i64 = 0;
+    let mut excluded_snapshot_or_cumulative: i64 = 0;
+    let mut excluded_undated: i64 = 0;
+    let mut excluded_missing_fields: i64 = 0;
+    let mut day_cache: HashMap<String, String> = HashMap::new();
+
+    for row in rows {
+        let (time_utc, total_input, output_raw, scope, mode, semantics, agent) = row?;
+        if is_incomparable_daily_source(&agent, &semantics) {
+            excluded_incomparable += 1;
+            continue;
+        }
+        if is_snapshot_or_cumulative_usage(&scope, &mode) {
+            excluded_snapshot_or_cumulative += 1;
+            continue;
+        }
+        let Some(time_utc) = time_utc.filter(|value| !value.is_empty()) else {
+            excluded_undated += 1;
+            continue;
+        };
+        let (Some(input), Some(output)) = (total_input, output_raw) else {
+            excluded_missing_fields += 1;
+            continue;
+        };
+        let day = resolve_usage_local_day(&time_utc, timezone, &mut day_cache);
+        if day == "undated" {
+            excluded_undated += 1;
+            continue;
+        }
+        let acc = day_map.entry(day).or_insert(DailyTokenAcc {
+            input: 0,
+            output: 0,
+            record_count: 0,
+        });
+        acc.input += i128::from(input);
+        acc.output += i128::from(output);
+        acc.record_count += 1;
+    }
+
+    let mut days: Vec<(String, DailyTokenAcc)> = day_map.into_iter().collect();
+    days.sort_by(|left, right| right.0.cmp(&left.0));
+    let totals = DailyTokenTotals {
+        today_date: local_today_key(timezone),
+        days,
+        excluded_incomparable,
+        excluded_snapshot_or_cumulative,
+        excluded_undated,
+        excluded_missing_fields,
+    };
+    daily_totals_to_json(&totals, timezone)
+}
+
+fn is_incomparable_daily_source(agent: &str, semantics: &str) -> bool {
+    agent == "cursor"
+        || agent == "antigravity"
+        || (semantics != "includes_cache" && semantics != "excludes_cache")
+}
+
+fn is_snapshot_or_cumulative_usage(scope: &str, mode: &str) -> bool {
+    scope != "request" || mode == "cumulative" || scope == "snapshot"
+}
+
+fn resolve_usage_local_day(
+    time_utc: &str,
+    timezone: &str,
+    cache: &mut HashMap<String, String>,
+) -> String {
+    if let Some(cached) = cache.get(time_utc) {
+        return cached.clone();
+    }
+    let formatted = format_day_key(time_utc, timezone);
+    cache.insert(time_utc.to_string(), formatted.clone());
+    formatted
+}
+
+fn local_today_key(timezone: &str) -> String {
+    let now = Utc::now();
+    if let Ok(tz) = timezone.parse::<chrono_tz::Tz>() {
+        let local = now.with_timezone(&tz);
+        return format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day());
+    }
+    now.format("%Y-%m-%d").to_string()
+}
+
+fn daily_totals_to_json(totals: &DailyTokenTotals, timezone: &str) -> Result<Value> {
+    let mut range_input: i128 = 0;
+    let mut range_output: i128 = 0;
+    let mut range_records: i64 = 0;
+    let mut today_acc: Option<&DailyTokenAcc> = None;
+    let mut days_json: Vec<Value> = Vec::with_capacity(totals.days.len());
+
+    for (date, acc) in &totals.days {
+        range_input += acc.input;
+        range_output += acc.output;
+        range_records += acc.record_count;
+        if date == &totals.today_date {
+            today_acc = Some(acc);
+        }
+        days_json.push(daily_day_json(date, acc)?);
+    }
+
+    let range_json = if totals.days.is_empty() {
+        json!({
+            "input": Value::Null,
+            "output": Value::Null,
+            "total": Value::Null,
+            "recordCount": 0
+        })
+    } else {
+        json!({
+            "input": i128_to_i64(range_input)?,
+            "output": i128_to_i64(range_output)?,
+            "total": i128_to_i64(range_input + range_output)?,
+            "recordCount": range_records
+        })
+    };
+
+    let today_json = if let Some(acc) = today_acc {
+        daily_day_json(&totals.today_date, acc)?
+    } else {
+        json!({
+            "date": totals.today_date,
+            "input": Value::Null,
+            "output": Value::Null,
+            "total": Value::Null,
+            "recordCount": 0
+        })
+    };
+
+    Ok(json!({
+        "timezone": timezone,
+        "todayDate": totals.today_date,
+        "formula": DAILY_TOTALS_FORMULA,
+        "today": today_json,
+        "range": range_json,
+        "days": days_json,
+        "excluded": {
+            "incomparable": totals.excluded_incomparable,
+            "snapshotOrCumulative": totals.excluded_snapshot_or_cumulative,
+            "undated": totals.excluded_undated,
+            "missingFields": totals.excluded_missing_fields
+        },
+        "notes": {
+            "timezone": format!("按使用记录 time_utc 转换到本地时区 {timezone} 的自然日划分，不使用会话开始时间"),
+            "formula": DAILY_TOTALS_FORMULA,
+            "missingData": "仅统计去重后 counted=1 的有效主请求，且同一行同时具备 total_input_value 与 output_raw。缺字段、未定日期的记录不计入，也不与其他行互相补齐。无核算结果显示 —，明确 0 显示 0",
+            "excludedSources": "未纳入 Cursor、Antigravity 等不可比来源，以及快照、累计、非 request 范围记录"
+        }
+    }))
+}
+
+fn daily_day_json(date: &str, acc: &DailyTokenAcc) -> Result<Value> {
+    Ok(json!({
+        "date": date,
+        "input": i128_to_i64(acc.input)?,
+        "output": i128_to_i64(acc.output)?,
+        "total": i128_to_i64(acc.input + acc.output)?,
+        "recordCount": acc.record_count
+    }))
+}
+
+fn i128_to_i64(value: i128) -> Result<i64> {
+    i64::try_from(value).map_err(|_| anyhow!("daily token total overflow"))
 }
 
 fn parse_overview_filter(p: &Value) -> QueryFilter {
@@ -1305,7 +1530,7 @@ fn parse_filter_value(v: &Value) -> QueryFilter {
     if v.is_null() {
         return QueryFilter::default();
     }
-    QueryFilter {
+    let mut filter = QueryFilter {
         agent: nonempty_str(v, &["agent"]),
         source_id: nonempty_str(v, &["sourceId", "source_id"]),
         project_key: nonempty_str(v, &["projectKey", "project_key"]),
@@ -1317,7 +1542,100 @@ fn parse_filter_value(v: &Value) -> QueryFilter {
         include_undated: bool_field(v, &["includeUndated", "include_undated"]),
         undated_only: bool_field(v, &["undatedOnly", "undated_only"]),
         search: nonempty_str(v, &["search"]),
+    };
+    normalize_filter_time_bounds(&mut filter);
+    filter
+}
+
+pub(crate) fn normalize_filter_json(filter: &Value) -> Value {
+    let parsed = parse_filter_value(filter);
+    let mut out = if filter.is_object() {
+        filter.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(start) = parsed.start_utc {
+            obj.insert("startUtc".to_string(), json!(start));
+        }
+        if let Some(end) = parsed.end_utc {
+            obj.insert("endUtc".to_string(), json!(end));
+        }
+        obj.insert(
+            "timezone".to_string(),
+            json!(resolve_timezone(parsed.timezone.as_deref())),
+        );
+        obj.insert("includeUndated".to_string(), json!(parsed.include_undated));
+        obj.insert("undatedOnly".to_string(), json!(parsed.undated_only));
     }
+    out
+}
+
+fn normalize_filter_time_bounds(filter: &mut QueryFilter) {
+    let timezone = resolve_timezone(filter.timezone.as_deref());
+    if filter.timezone.is_none() {
+        filter.timezone = Some(timezone.clone());
+    }
+    if let Some(start) = filter.start_utc.clone() {
+        filter.start_utc = Some(normalize_start_bound(&start, &timezone));
+    }
+    if let Some(end) = filter.end_utc.clone() {
+        filter.end_utc = Some(normalize_end_bound(&end, &timezone));
+    }
+}
+
+fn normalize_start_bound(value: &str, timezone: &str) -> String {
+    if let Some(date) = calendar_date_if_date_only(value) {
+        if let Some(bound) = local_midnight_utc_rfc3339(date, timezone) {
+            return bound;
+        }
+    }
+    value.to_string()
+}
+
+fn normalize_end_bound(value: &str, timezone: &str) -> String {
+    if let Some(date) = calendar_date_if_date_only(value) {
+        if let Some(next) = date.succ_opt() {
+            if let Some(bound) = local_midnight_utc_rfc3339(next, timezone) {
+                return bound;
+            }
+        }
+    }
+    value.to_string()
+}
+
+fn calendar_date_if_date_only(value: &str) -> Option<NaiveDate> {
+    if value.len() == 10 {
+        return NaiveDate::parse_from_str(value, "%Y-%m-%d").ok();
+    }
+    None
+}
+
+fn local_midnight_utc_rfc3339(date: NaiveDate, timezone: &str) -> Option<String> {
+    let tz = timezone.parse::<chrono_tz::Tz>().ok()?;
+    let mut naive = date.and_hms_opt(0, 0, 0)?;
+    for _ in 0..180 {
+        match tz.from_local_datetime(&naive) {
+            LocalResult::Single(local) => {
+                return Some(
+                    local
+                        .with_timezone(&Utc)
+                        .to_rfc3339_opts(SecondsFormat::Millis, true),
+                );
+            }
+            LocalResult::Ambiguous(earliest, _) => {
+                return Some(
+                    earliest
+                        .with_timezone(&Utc)
+                        .to_rfc3339_opts(SecondsFormat::Millis, true),
+                );
+            }
+            LocalResult::None => {
+                naive += Duration::minutes(1);
+            }
+        }
+    }
+    None
 }
 
 fn nonempty_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -2140,5 +2458,841 @@ fn join_agent_names(agents: &[String]) -> String {
 fn push_unique(list: &mut Vec<String>, value: &str) {
     if !list.iter().any(|v| v == value) {
         list.push(value.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{params, Connection, OpenFlags};
+    use serde_json::json;
+    use std::path::Path;
+
+    struct UsageSeed<'a> {
+        id: &'a str,
+        source_id: &'a str,
+        session_id: &'a str,
+        project_key: &'a str,
+        model: &'a str,
+        session_start_utc: Option<&'a str>,
+        time_utc: Option<&'a str>,
+        scope: &'a str,
+        mode: &'a str,
+        semantics: &'a str,
+        counted: i64,
+        total_input: Option<i64>,
+        output: Option<i64>,
+        cache_read: Option<i64>,
+        reasoning: Option<i64>,
+    }
+
+    fn open_memory() -> Connection {
+        crate::db::open(Path::new(":memory:")).expect("open memory db")
+    }
+
+    fn insert_source(db: &Connection, source_id: &str, agent: &str) {
+        db.execute(
+            "INSERT INTO sources(id, agent, root_alias, adapter_version, capabilities_json, state, created_utc)
+             VALUES(?1, ?2, ?3, 'test', '{}', 'active', '2026-01-01T00:00:00Z')",
+            params![source_id, agent, format!("{agent}-alias")],
+        )
+        .expect("insert source");
+        db.execute(
+            "INSERT INTO files(id, source_id, physical_id, relative_path, file_alias, active)
+             VALUES(?1, ?2, ?3, 'synthetic.jsonl', 'alias.jsonl', 1)",
+            params![format!("file-{source_id}"), source_id, format!("phys-{source_id}")],
+        )
+        .expect("insert file");
+    }
+
+    fn insert_usage_seed(db: &Connection, seed: &UsageSeed<'_>) {
+        db.execute(
+            "INSERT OR IGNORE INTO sessions(id, source_id, external_id, project_key, model, status, start_utc, time_basis)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'completed', ?6, 'source')",
+            params![
+                seed.session_id,
+                seed.source_id,
+                format!("ext-{}", seed.session_id),
+                seed.project_key,
+                seed.model,
+                seed.session_start_utc
+            ],
+        )
+        .expect("insert session");
+        let event_offset: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(offset), -1) + 1 FROM events WHERE file_id = ?1",
+                params![format!("file-{}", seed.source_id)],
+                |row| row.get(0),
+            )
+            .expect("next event offset");
+        db.execute(
+            "INSERT INTO events(id, source_id, session_id, file_id, offset, kind, time_utc, observed_utc, adapter_version, summary)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'usage_reported', ?6, '2026-01-01T00:00:00Z', 'test', '')",
+            params![
+                format!("event-{}", seed.id),
+                seed.source_id,
+                seed.session_id,
+                format!("file-{}", seed.source_id),
+                event_offset,
+                seed.time_utc
+            ],
+        )
+        .expect("insert event");
+        db.execute(
+            "INSERT INTO usage_facts(
+                id, source_id, session_id, event_id, fact_key, scope, mode, semantics, model,
+                input_raw, cache_read_raw, output_raw, reasoning_raw, total_input_value,
+                quality_json, counted, time_utc
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, '{}', ?15, ?16)",
+            params![
+                format!("usage-{}", seed.id),
+                seed.source_id,
+                seed.session_id,
+                format!("event-{}", seed.id),
+                format!("fact-{}", seed.id),
+                seed.scope,
+                seed.mode,
+                seed.semantics,
+                seed.model,
+                seed.total_input,
+                seed.cache_read,
+                seed.output,
+                seed.reasoning,
+                seed.total_input,
+                seed.counted,
+                seed.time_utc
+            ],
+        )
+        .expect("insert usage");
+    }
+
+    fn query_usage_with(db: &mut Connection, filter: Value, granularity: &str) -> Value {
+        handle(
+            db,
+            "query_usage",
+            &json!({
+                "filter": filter,
+                "granularity": granularity,
+                "groupBy": "agent"
+            }),
+        )
+        .expect("query_usage")
+    }
+
+    fn daily_totals(usage: &Value) -> &Value {
+        usage.get("dailyTotals").expect("dailyTotals")
+    }
+
+    fn json_i64_field(value: &Value, key: &str) -> Option<i64> {
+        value.get(key).and_then(Value::as_i64)
+    }
+
+    fn day_row<'a>(daily: &'a Value, date: &str) -> &'a Value {
+        daily
+            .get("days")
+            .and_then(Value::as_array)
+            .expect("days")
+            .iter()
+            .find(|row| row.get("date").and_then(Value::as_str) == Some(date))
+            .unwrap_or_else(|| panic!("missing day {date}"))
+    }
+
+    fn seed_codex_source(db: &Connection) {
+        insert_source(db, "src-codex", "codex");
+    }
+
+    #[test]
+    fn daily_totals_split_by_usage_local_day_not_session_start() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "cross-a",
+                source_id: "src-codex",
+                session_id: "ses-cross",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-20T01:00:00Z"),
+                time_utc: Some("2026-12-21T16:30:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(100),
+                output: Some(10),
+                cache_read: Some(40),
+                reasoning: Some(3),
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "cross-b",
+                source_id: "src-codex",
+                session_id: "ses-cross",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-20T01:00:00Z"),
+                time_utc: Some("2026-12-22T16:30:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(200),
+                output: Some(20),
+                cache_read: Some(80),
+                reasoning: Some(4),
+            },
+        );
+
+        let usage = query_usage_with(&mut db, json!({ "timezone": "Asia/Shanghai" }), "day");
+        let daily = daily_totals(&usage);
+        let days = daily.get("days").and_then(Value::as_array).expect("days");
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].get("date").and_then(Value::as_str), Some("2026-12-23"));
+        assert_eq!(days[1].get("date").and_then(Value::as_str), Some("2026-12-22"));
+        assert_eq!(json_i64_field(day_row(daily, "2026-12-22"), "input"), Some(100));
+        assert_eq!(json_i64_field(day_row(daily, "2026-12-22"), "output"), Some(10));
+        assert_eq!(json_i64_field(day_row(daily, "2026-12-22"), "total"), Some(110));
+        assert_eq!(json_i64_field(day_row(daily, "2026-12-23"), "input"), Some(200));
+        assert_eq!(json_i64_field(day_row(daily, "2026-12-23"), "output"), Some(20));
+        assert_eq!(json_i64_field(day_row(daily, "2026-12-23"), "total"), Some(220));
+        assert_eq!(
+            json_i64_field(daily.get("range").expect("range"), "total"),
+            Some(330)
+        );
+    }
+
+    #[test]
+    fn daily_totals_skip_partial_rows_without_filling_from_others() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "complete",
+                source_id: "src-codex",
+                session_id: "ses-miss",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(50),
+                output: Some(5),
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "missing-output",
+                source_id: "src-codex",
+                session_id: "ses-miss",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T03:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(999),
+                output: None,
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "missing-input",
+                source_id: "src-codex",
+                session_id: "ses-miss",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T04:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: None,
+                output: Some(888),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "undated",
+                source_id: "src-codex",
+                session_id: "ses-miss",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: None,
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(70),
+                output: Some(7),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+
+        let usage = query_usage_with(
+            &mut db,
+            json!({ "timezone": "UTC", "includeUndated": true }),
+            "day",
+        );
+        let daily = daily_totals(&usage);
+        let days = daily.get("days").and_then(Value::as_array).expect("days");
+        assert_eq!(days.len(), 1);
+        assert_eq!(json_i64_field(&days[0], "input"), Some(50));
+        assert_eq!(json_i64_field(&days[0], "output"), Some(5));
+        assert_eq!(json_i64_field(&days[0], "total"), Some(55));
+        assert_eq!(
+            json_i64_field(daily.get("excluded").expect("excluded"), "missingFields"),
+            Some(2)
+        );
+        assert_eq!(
+            json_i64_field(daily.get("excluded").expect("excluded"), "undated"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn daily_totals_ignore_uncounted_duplicates_snapshots_and_keep_explicit_zero() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "kept",
+                source_id: "src-codex",
+                session_id: "ses-dedup",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(0),
+                output: Some(0),
+                cache_read: Some(0),
+                reasoning: Some(0),
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "dup",
+                source_id: "src-codex",
+                session_id: "ses-dedup",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 0,
+                total_input: Some(500),
+                output: Some(50),
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "turn-snap",
+                source_id: "src-codex",
+                session_id: "ses-dedup",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:10:00Z"),
+                scope: "turn",
+                mode: "cumulative",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(900),
+                output: Some(90),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "cumul",
+                source_id: "src-codex",
+                session_id: "ses-dedup",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:20:00Z"),
+                scope: "request",
+                mode: "cumulative",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(800),
+                output: Some(80),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+
+        let usage = query_usage_with(&mut db, json!({ "timezone": "UTC" }), "day");
+        let daily = daily_totals(&usage);
+        let row = day_row(daily, "2026-12-22");
+        assert_eq!(json_i64_field(row, "input"), Some(0));
+        assert_eq!(json_i64_field(row, "output"), Some(0));
+        assert_eq!(json_i64_field(row, "total"), Some(0));
+        assert_eq!(json_i64_field(row, "recordCount"), Some(1));
+        assert_eq!(
+            json_i64_field(daily.get("range").expect("range"), "total"),
+            Some(0)
+        );
+        assert_eq!(
+            json_i64_field(
+                daily.get("excluded").expect("excluded"),
+                "snapshotOrCumulative"
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn daily_totals_follow_filters_and_exclude_incomparable_sources() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_source(&db, "src-cursor", "cursor");
+        insert_source(&db, "src-ag", "antigravity");
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "codex-keep",
+                source_id: "src-codex",
+                session_id: "ses-keep",
+                project_key: "proj-keep",
+                model: "gpt-keep",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(30),
+                output: Some(3),
+                cache_read: Some(1000),
+                reasoning: Some(1000),
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "codex-other",
+                source_id: "src-codex",
+                session_id: "ses-other",
+                project_key: "proj-other",
+                model: "gpt-other",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T03:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(40),
+                output: Some(4),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "cursor-row",
+                source_id: "src-cursor",
+                session_id: "ses-cursor",
+                project_key: "proj-keep",
+                model: "gpt-keep",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T04:00:00Z"),
+                scope: "request",
+                mode: "raw",
+                semantics: "separate_fields",
+                counted: 1,
+                total_input: None,
+                output: Some(350),
+                cache_read: Some(8000),
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "ag-row",
+                source_id: "src-ag",
+                session_id: "ses-ag",
+                project_key: "proj-keep",
+                model: "gpt-keep",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T05:00:00Z"),
+                scope: "step",
+                mode: "raw",
+                semantics: "unknown",
+                counted: 1,
+                total_input: None,
+                output: Some(20),
+                cache_read: Some(500),
+                reasoning: None,
+            },
+        );
+
+        let filtered = query_usage_with(
+            &mut db,
+            json!({
+                "timezone": "UTC",
+                "agent": "codex",
+                "projectKey": "proj-keep",
+                "model": "gpt-keep",
+                "startUtc": "2026-12-22T00:00:00Z",
+                "endUtc": "2026-12-23T00:00:00Z"
+            }),
+            "day",
+        );
+        let daily = daily_totals(&filtered);
+        assert_eq!(
+            json_i64_field(daily.get("range").expect("range"), "input"),
+            Some(30)
+        );
+        assert_eq!(
+            json_i64_field(daily.get("range").expect("range"), "output"),
+            Some(3)
+        );
+        assert_eq!(
+            json_i64_field(daily.get("range").expect("range"), "total"),
+            Some(33)
+        );
+
+        let all = query_usage_with(&mut db, json!({ "timezone": "UTC" }), "day");
+        let all_daily = daily_totals(&all);
+        assert_eq!(
+            json_i64_field(all_daily.get("range").expect("range"), "total"),
+            Some(77)
+        );
+        assert_eq!(
+            json_i64_field(all_daily.get("excluded").expect("excluded"), "incomparable"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn daily_totals_stay_daily_when_usage_granularity_is_week_or_month() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "week-a",
+                source_id: "src-codex",
+                session_id: "ses-week",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-21T01:00:00Z"),
+                time_utc: Some("2026-12-21T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(11),
+                output: Some(1),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "week-b",
+                source_id: "src-codex",
+                session_id: "ses-week",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-21T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(22),
+                output: Some(2),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+
+        for granularity in ["week", "month"] {
+            let usage = query_usage_with(&mut db, json!({ "timezone": "UTC" }), granularity);
+            assert_eq!(
+                usage.get("granularity").and_then(Value::as_str),
+                Some(granularity)
+            );
+            let daily = daily_totals(&usage);
+            let days = daily.get("days").and_then(Value::as_array).expect("days");
+            assert_eq!(days.len(), 2);
+            assert_eq!(days[0].get("date").and_then(Value::as_str), Some("2026-12-22"));
+            assert_eq!(days[1].get("date").and_then(Value::as_str), Some("2026-12-21"));
+            let series = usage.get("series").and_then(Value::as_array).expect("series");
+            assert!(!series.is_empty());
+            let bucket = series[0].get("bucket").and_then(Value::as_str).unwrap_or("");
+            if granularity == "week" {
+                assert!(bucket.contains("-W"), "week bucket should stay weekly: {bucket}");
+            } else {
+                assert_eq!(bucket, "2026-12");
+            }
+        }
+    }
+
+    #[test]
+    fn daily_totals_shanghai_local_day_filter_crosses_utc_and_cross_day_session() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "before-local-day",
+                source_id: "src-codex",
+                session_id: "ses-cross-day",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-20T01:00:00Z"),
+                time_utc: Some("2026-12-21T15:59:59.000Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(11),
+                output: Some(1),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "local-day-start",
+                source_id: "src-codex",
+                session_id: "ses-cross-day",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-20T01:00:00Z"),
+                time_utc: Some("2026-12-21T16:00:00.000Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(100),
+                output: Some(10),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "local-day-end",
+                source_id: "src-codex",
+                session_id: "ses-cross-day",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-20T01:00:00Z"),
+                time_utc: Some("2026-12-22T15:59:59.000Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(200),
+                output: Some(20),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "after-local-day",
+                source_id: "src-codex",
+                session_id: "ses-cross-day",
+                project_key: "proj-a",
+                model: "gpt-test",
+                session_start_utc: Some("2026-12-20T01:00:00Z"),
+                time_utc: Some("2026-12-22T16:00:00.000Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(300),
+                output: Some(30),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+
+        let unfiltered = query_usage_with(&mut db, json!({ "timezone": "Asia/Shanghai" }), "day");
+        let unfiltered_daily = daily_totals(&unfiltered);
+        let unfiltered_days = unfiltered_daily
+            .get("days")
+            .and_then(Value::as_array)
+            .expect("days");
+        assert_eq!(unfiltered_days.len(), 3);
+        assert_eq!(
+            json_i64_field(day_row(unfiltered_daily, "2026-12-21"), "total"),
+            Some(12)
+        );
+        assert_eq!(
+            json_i64_field(day_row(unfiltered_daily, "2026-12-22"), "input"),
+            Some(300)
+        );
+        assert_eq!(
+            json_i64_field(day_row(unfiltered_daily, "2026-12-22"), "output"),
+            Some(30)
+        );
+        assert_eq!(
+            json_i64_field(day_row(unfiltered_daily, "2026-12-22"), "total"),
+            Some(330)
+        );
+        assert_eq!(
+            json_i64_field(day_row(unfiltered_daily, "2026-12-22"), "recordCount"),
+            Some(2)
+        );
+        assert_eq!(
+            json_i64_field(day_row(unfiltered_daily, "2026-12-23"), "total"),
+            Some(330)
+        );
+
+        for filter in [
+            json!({
+                "timezone": "Asia/Shanghai",
+                "startUtc": "2026-12-21T16:00:00.000Z",
+                "endUtc": "2026-12-22T16:00:00.000Z"
+            }),
+            json!({
+                "timezone": "Asia/Shanghai",
+                "startUtc": "2026-12-22",
+                "endUtc": "2026-12-22"
+            }),
+        ] {
+            let usage = query_usage_with(&mut db, filter, "day");
+            let daily = daily_totals(&usage);
+            let days = daily.get("days").and_then(Value::as_array).expect("days");
+            assert_eq!(days.len(), 1);
+            assert_eq!(days[0].get("date").and_then(Value::as_str), Some("2026-12-22"));
+            assert_eq!(json_i64_field(&days[0], "input"), Some(300));
+            assert_eq!(json_i64_field(&days[0], "output"), Some(30));
+            assert_eq!(json_i64_field(&days[0], "total"), Some(330));
+            assert_eq!(json_i64_field(&days[0], "recordCount"), Some(2));
+            assert_eq!(
+                json_i64_field(daily.get("range").expect("range"), "total"),
+                Some(330)
+            );
+        }
+
+        let precise_utc = query_usage_with(
+            &mut db,
+            json!({
+                "timezone": "Asia/Shanghai",
+                "startUtc": "2026-12-22T00:00:00.000Z",
+                "endUtc": "2026-12-23T00:00:00.000Z"
+            }),
+            "day",
+        );
+        let precise_daily = daily_totals(&precise_utc);
+        let precise_days = precise_daily.get("days").and_then(Value::as_array).expect("days");
+        assert_eq!(precise_days.len(), 2);
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-22"), "input"), Some(200));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-22"), "output"), Some(20));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-22"), "total"), Some(220));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-22"), "recordCount"), Some(1));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-23"), "input"), Some(300));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-23"), "output"), Some(30));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-23"), "total"), Some(330));
+        assert_eq!(json_i64_field(day_row(precise_daily, "2026-12-23"), "recordCount"), Some(1));
+        assert_eq!(
+            json_i64_field(precise_daily.get("range").expect("range"), "total"),
+            Some(550)
+        );
+    }
+
+    #[test]
+    fn daily_totals_empty_range_uses_null_not_zero() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        let usage = query_usage_with(&mut db, json!({ "timezone": "UTC" }), "day");
+        let daily = daily_totals(&usage);
+        assert!(daily.get("days").and_then(Value::as_array).expect("days").is_empty());
+        assert!(daily
+            .get("range")
+            .and_then(|range| range.get("total"))
+            .expect("range total")
+            .is_null());
+        assert!(daily
+            .get("today")
+            .and_then(|today| today.get("total"))
+            .expect("today total")
+            .is_null());
+    }
+
+    #[test]
+    #[ignore]
+    fn qa_print_daily_token_totals() {
+        let db_path = std::env::var("AL_QA_DB").expect("AL_QA_DB");
+        let path = Path::new(&db_path);
+        assert!(path.is_absolute(), "AL_QA_DB must be an absolute path");
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open readonly qa db");
+        let usage = query_usage_with(&mut conn, json!({}), "day");
+        let daily = daily_totals(&usage);
+        println!(
+            "daily_totals timezone={} today_date={} formula={}",
+            daily.get("timezone").and_then(Value::as_str).unwrap_or(""),
+            daily.get("todayDate").and_then(Value::as_str).unwrap_or(""),
+            daily.get("formula").and_then(Value::as_str).unwrap_or("")
+        );
+        if let Some(days) = daily.get("days").and_then(Value::as_array) {
+            for day in days {
+                println!(
+                    "daily_total date={} input={} output={} total={}",
+                    day.get("date").and_then(Value::as_str).unwrap_or(""),
+                    json_i64_field(day, "input").unwrap_or(-1),
+                    json_i64_field(day, "output").unwrap_or(-1),
+                    json_i64_field(day, "total").unwrap_or(-1)
+                );
+            }
+        }
+        let range = daily.get("range").expect("range");
+        println!(
+            "daily_total_range input={} output={} total={}",
+            json_i64_field(range, "input").unwrap_or(-1),
+            json_i64_field(range, "output").unwrap_or(-1),
+            json_i64_field(range, "total").unwrap_or(-1)
+        );
     }
 }

@@ -4,10 +4,10 @@ import { QualityBadge } from './Badge';
 
 interface KpiCardProps {
   label: string;
-  valueText: string;
+  valueText: React.ReactNode;
   isUnknown?: boolean;
   quality?: MetricQuality;
-  subtext: string;
+  subtext: React.ReactNode;
   onClick?: () => void;
 }
 

@@ -1,6 +1,6 @@
 import type { ContextCategory, IssueCode, OptimizationRuleId, RuleSetting } from './types';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 export const SCHEMA_VERSION = 2;
 export const RULE_VERSION = 'v1.0.0';
 export const TOKENIZER_FALLBACK_ID = 'utf8_char_approx_v1';

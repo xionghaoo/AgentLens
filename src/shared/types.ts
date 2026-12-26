@@ -477,9 +477,44 @@ export interface UsageBreakdownRow {
   separateFieldsNote?: string;
 }
 
+export interface DailyTokenTotalRow {
+  date: string;
+  input: number | null;
+  output: number | null;
+  total: number | null;
+  recordCount: number;
+}
+
+export interface DailyTokenTotals {
+  timezone: string;
+  todayDate: string;
+  formula: string;
+  today: DailyTokenTotalRow;
+  range: {
+    input: number | null;
+    output: number | null;
+    total: number | null;
+    recordCount: number;
+  };
+  days: DailyTokenTotalRow[];
+  excluded: {
+    incomparable: number;
+    snapshotOrCumulative: number;
+    undated: number;
+    missingFields: number;
+  };
+  notes: {
+    timezone: string;
+    formula: string;
+    missingData: string;
+    excludedSources: string;
+  };
+}
+
 export interface UsageAnalyticsResponse {
   granularity: 'day' | 'week' | 'month';
   timezone: string;
+  dailyTotals: DailyTokenTotals;
   rows: UsageBreakdownRow[];
   series: Array<{
     bucket: string;
@@ -662,9 +697,12 @@ export interface DiagnosticsSummary {
   sources: SourceRecord[];
 }
 
+export type ExportReportKind = 'sessions' | 'daily_usage' | 'tools';
+
 export interface ExportRequest {
   filter: QueryFilter;
   format: 'csv' | 'json';
+  reportKind?: ExportReportKind;
   targetFileToken?: string;
   targetPath?: string;
 }
@@ -677,6 +715,8 @@ export interface ExportResult {
   timezone: string;
   missingFieldStats: Record<string, number>;
   generatedAtUtc: string;
+  truncated?: boolean;
+  reportKind?: ExportReportKind;
 }
 
 export interface PurgeRequest {
