@@ -31,6 +31,7 @@ interface SessionTimelineViewProps {
   selectedEventId: string | null;
   onSelectEvent: (eventId: string) => void;
   onSelectSession: (sessionId: string) => void;
+  onRequestPage?: (page: number, pageSize: number) => void;
 }
 
 export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
@@ -39,7 +40,8 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
   loading,
   selectedEventId,
   onSelectEvent,
-  onSelectSession
+  onSelectSession,
+  onRequestPage
 }) => {
   const [pageSize, setPageSize] = useState<number>(MAX_TIMELINE_EVENTS_PER_PAGE);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -50,6 +52,7 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
   const [jumpNotice, setJumpNotice] = useState<string | null>(null);
   const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null);
   const [pendingScrollEventId, setPendingScrollEventId] = useState<string | null>(null);
+  const [pendingScrollGlobalIndex, setPendingScrollGlobalIndex] = useState<number | null>(null);
   const [showAllChildSessions, setShowAllChildSessions] = useState<boolean>(false);
 
   const paneBodyRef = useRef<HTMLDivElement | null>(null);
@@ -64,6 +67,7 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
     setJumpNotice(null);
     setHighlightedEventId(null);
     setPendingScrollEventId(null);
+    setPendingScrollGlobalIndex(null);
     setShowAllChildSessions(false);
     if (paneBodyRef.current) {
       paneBodyRef.current.scrollTop = 0;
@@ -73,6 +77,18 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
   const activeTimeline =
     timeline && (!sessionId || timeline.session.id === sessionId) ? timeline : null;
   const showInitialLoading = loading && !activeTimeline;
+  const isServerPaged = Boolean(activeTimeline?.pagination);
+  const turnIndexById = useMemo(() => {
+    const map = new Map<
+      string,
+      NonNullable<SessionTimelineResponse['turnIndex']>[number]
+    >();
+    const items = activeTimeline?.turnIndex ?? [];
+    for (let i = 0; i < items.length; i++) {
+      map.set(items[i].turnId, items[i]);
+    }
+    return map;
+  }, [activeTimeline]);
 
   // Flatten turn events and unassigned events in one linear pass for O(1) page slicing
   const flatData = useMemo(() => {
@@ -94,36 +110,74 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
     const emptyTurns: TimelineTurnGroup[] = [];
     const turnFirstGlobalIndex = new Map<number, number>();
     const turnSequencesWithEvents: number[] = [];
+    const serverPaged = Boolean(activeTimeline.pagination);
+    const startIndex = activeTimeline.pagination?.startIndex ?? 0;
+
+    if (serverPaged && activeTimeline.turnIndex) {
+      for (let t = 0; t < activeTimeline.turnIndex.length; t++) {
+        const turnMeta = activeTimeline.turnIndex[t];
+        if (turnMeta.eventCount === 0) {
+          emptyTurns.push({
+            turnId: turnMeta.turnId,
+            externalId: turnMeta.externalId,
+            sequence: turnMeta.sequence,
+            status: turnMeta.status,
+            basis: turnMeta.basis,
+            startedAtUtc: turnMeta.startedAtUtc,
+            endedAtUtc: turnMeta.endedAtUtc,
+            events: []
+          });
+          continue;
+        }
+        if (turnMeta.firstGlobalIndex !== null && !turnFirstGlobalIndex.has(turnMeta.sequence)) {
+          turnFirstGlobalIndex.set(turnMeta.sequence, turnMeta.firstGlobalIndex);
+          turnSequencesWithEvents.push(turnMeta.sequence);
+        }
+      }
+    }
 
     for (let t = 0; t < activeTimeline.turns.length; t++) {
       const turn = activeTimeline.turns[t];
       if (turn.events.length === 0) {
-        emptyTurns.push(turn);
+        if (!serverPaged) emptyTurns.push(turn);
         continue;
       }
-      if (!turnFirstGlobalIndex.has(turn.sequence)) {
+      const turnMeta = turnIndexById.get(turn.turnId);
+      const turnStartIndex = turnMeta?.firstGlobalIndex ?? (serverPaged ? startIndex : entries.length);
+      if (!serverPaged && !turnFirstGlobalIndex.has(turn.sequence)) {
         turnFirstGlobalIndex.set(turn.sequence, entries.length);
         turnSequencesWithEvents.push(turn.sequence);
       }
       for (let e = 0; e < turn.events.length; e++) {
+        const globalIndex = serverPaged ? startIndex + entries.length : entries.length;
         entries.push({
           event: turn.events[e],
           turn,
-          indexInGroup: e,
-          globalIndex: entries.length
+          indexInGroup: serverPaged ? globalIndex - turnStartIndex : e,
+          globalIndex
         });
       }
     }
 
-    const turnEventCount = entries.length;
-    const unassignedStartIndex = activeTimeline.unassignedEvents.length > 0 ? entries.length : -1;
+    const turnEventCount = serverPaged
+      ? (activeTimeline.pagination?.turnEventCount ?? entries.length)
+      : entries.length;
+    const unassignedCount = serverPaged
+      ? (activeTimeline.pagination?.unassignedEventCount ?? activeTimeline.unassignedEvents.length)
+      : activeTimeline.unassignedEvents.length;
+    const unassignedStartIndex = serverPaged
+      ? (activeTimeline.pagination?.unassignedStartIndex ?? -1)
+      : activeTimeline.unassignedEvents.length > 0
+        ? entries.length
+        : -1;
 
     for (let u = 0; u < activeTimeline.unassignedEvents.length; u++) {
+      const globalIndex = serverPaged ? startIndex + entries.length : entries.length;
       entries.push({
         event: activeTimeline.unassignedEvents[u],
         turn: null,
-        indexInGroup: u,
-        globalIndex: entries.length
+        indexInGroup: serverPaged && unassignedStartIndex >= 0 ? globalIndex - unassignedStartIndex : u,
+        globalIndex
       });
     }
 
@@ -132,30 +186,41 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
       emptyTurns,
       turnFirstGlobalIndex,
       turnSequencesWithEvents,
-      turnCount: activeTimeline.turns.length,
+      turnCount: serverPaged ? (activeTimeline.turnIndex?.length ?? activeTimeline.turns.length) : activeTimeline.turns.length,
       turnEventCount,
-      unassignedCount: activeTimeline.unassignedEvents.length,
+      unassignedCount,
       unassignedStartIndex,
-      totalEvents: entries.length
+      totalEvents: serverPaged
+        ? (activeTimeline.pagination?.totalEvents ?? entries.length)
+        : entries.length
     };
-  }, [activeTimeline]);
+  }, [activeTimeline, turnIndexById]);
 
   const effectivePageSize = Math.min(MAX_TIMELINE_EVENTS_PER_PAGE, Math.max(1, pageSize));
-  const totalPages = Math.max(1, Math.ceil(flatData.totalEvents / effectivePageSize));
+  const totalPages = isServerPaged
+    ? Math.max(1, activeTimeline?.pagination?.totalPages ?? 1)
+    : Math.max(1, Math.ceil(flatData.totalEvents / effectivePageSize));
   const safePage = Math.min(Math.max(1, currentPage), totalPages);
-  const pageStartIndex = (safePage - 1) * effectivePageSize;
-  const pageEndIndex = Math.min(flatData.totalEvents, pageStartIndex + effectivePageSize);
+  const pageStartIndex = isServerPaged
+    ? (activeTimeline?.pagination?.startIndex ?? 0)
+    : (safePage - 1) * effectivePageSize;
+  const pageEndIndex = isServerPaged
+    ? (activeTimeline?.pagination?.endIndex ?? flatData.entries.length)
+    : Math.min(flatData.totalEvents, pageStartIndex + effectivePageSize);
 
   useEffect(() => {
     if (currentPage > totalPages) {
       setCurrentPage(totalPages);
       setPageJumpInput(String(totalPages));
+      if (isServerPaged && onRequestPage) {
+        onRequestPage(totalPages, effectivePageSize);
+      }
     }
-  }, [currentPage, totalPages]);
+  }, [currentPage, totalPages, isServerPaged, onRequestPage, effectivePageSize]);
 
   const pageEntries = useMemo(
-    () => flatData.entries.slice(pageStartIndex, pageEndIndex),
-    [flatData.entries, pageStartIndex, pageEndIndex]
+    () => (isServerPaged ? flatData.entries : flatData.entries.slice(pageStartIndex, pageEndIndex)),
+    [flatData.entries, pageStartIndex, pageEndIndex, isServerPaged]
   );
 
   // Group at most 200 sliced entries back into turn / unassigned visual blocks
@@ -173,25 +238,34 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
           key: groupKey,
           turn: entry.turn,
           entries: [entry],
-          totalInGroup: entry.turn ? entry.turn.events.length : flatData.unassignedCount,
+          totalInGroup: entry.turn
+            ? (turnIndexById.get(entry.turn.turnId)?.eventCount ?? entry.turn.events.length)
+            : flatData.unassignedCount,
           firstOrdinalInGroup: entry.indexInGroup + 1,
           lastOrdinalInGroup: entry.indexInGroup + 1
         });
       }
     }
     return groups;
-  }, [pageEntries, flatData.unassignedCount]);
+  }, [pageEntries, flatData.unassignedCount, turnIndexById]);
 
   const selectedEventGlobalIndex = useMemo(() => {
     if (!selectedEventId || flatData.totalEvents === 0) return -1;
     for (let i = 0; i < flatData.entries.length; i++) {
-      if (flatData.entries[i].event.id === selectedEventId) return i;
+      if (flatData.entries[i].event.id === selectedEventId) return flatData.entries[i].globalIndex;
+    }
+    if (isServerPaged && typeof activeTimeline?.pagination?.selectedEventGlobalIndex === 'number') {
+      return activeTimeline.pagination.selectedEventGlobalIndex;
     }
     return -1;
-  }, [flatData.entries, flatData.totalEvents, selectedEventId]);
+  }, [flatData.entries, flatData.totalEvents, selectedEventId, isServerPaged, activeTimeline]);
 
   const selectedEventPage =
-    selectedEventGlobalIndex >= 0 ? Math.floor(selectedEventGlobalIndex / effectivePageSize) + 1 : null;
+    selectedEventGlobalIndex >= 0
+      ? Math.floor(selectedEventGlobalIndex / effectivePageSize) + 1
+      : isServerPaged && typeof activeTimeline?.pagination?.selectedEventPage === 'number'
+        ? activeTimeline.pagination.selectedEventPage
+        : null;
   const isSelectedEventOnOtherPage = selectedEventPage !== null && selectedEventPage !== safePage;
 
   const unassignedStartPage =
@@ -202,16 +276,32 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
     flatData.unassignedStartIndex >= 0 && pageEndIndex > flatData.unassignedStartIndex;
 
   useEffect(() => {
+    if (pendingScrollGlobalIndex === null) return;
+    for (let i = 0; i < pageEntries.length; i++) {
+      if (pageEntries[i].globalIndex === pendingScrollGlobalIndex) {
+        setPendingScrollEventId(pageEntries[i].event.id);
+        setHighlightedEventId(pageEntries[i].event.id);
+        setPendingScrollGlobalIndex(null);
+        return;
+      }
+    }
+  }, [pendingScrollGlobalIndex, pageEntries]);
+
+  useEffect(() => {
     if (!pendingScrollEventId || !paneBodyRef.current) return;
     const rows = paneBodyRef.current.querySelectorAll<HTMLElement>('[data-timeline-event-id]');
+    let found = false;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].dataset.timelineEventId === pendingScrollEventId) {
         rows[i].scrollIntoView({ block: 'center' });
+        found = true;
         break;
       }
     }
-    setPendingScrollEventId(null);
-  }, [pendingScrollEventId, safePage, pageEntries]);
+    if (found || !isServerPaged) {
+      setPendingScrollEventId(null);
+    }
+  }, [pendingScrollEventId, safePage, pageEntries, isServerPaged]);
 
   const goToPage = (
     targetPage: number,
@@ -234,6 +324,9 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
     setPageJumpInput(String(clamped));
     setJumpNotice(options?.notice ?? null);
     setHighlightedEventId(options?.highlightEventId ?? null);
+    if (isServerPaged && onRequestPage && clamped !== (activeTimeline?.pagination?.page ?? safePage)) {
+      onRequestPage(clamped, effectivePageSize);
+    }
     if (options?.scrollToEventId) {
       setPendingScrollEventId(options.scrollToEventId);
     } else {
@@ -271,9 +364,19 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
       return;
     }
     const clampedOrdinal = Math.min(Math.max(1, parsed), flatData.totalEvents);
-    const targetEntry = flatData.entries[clampedOrdinal - 1];
     const targetPage = Math.floor((clampedOrdinal - 1) / effectivePageSize) + 1;
     setEventJumpInput(String(clampedOrdinal));
+    if (isServerPaged) {
+      setPendingScrollGlobalIndex(clampedOrdinal - 1);
+      goToPage(targetPage, {
+        notice:
+          clampedOrdinal !== parsed
+            ? `已定位到边界事件 #${formatNumber(clampedOrdinal)}（第 ${formatNumber(targetPage)} 页）`
+            : `已定位到事件 #${formatNumber(clampedOrdinal)}（第 ${formatNumber(targetPage)} 页）`
+      });
+      return;
+    }
+    const targetEntry = flatData.entries[clampedOrdinal - 1];
     goToPage(targetPage, {
       scrollToEventId: targetEntry.event.id,
       highlightEventId: targetEntry.event.id,
@@ -311,9 +414,18 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
       targetGlobalIndex = flatData.turnFirstGlobalIndex.get(nearestSeq) ?? 0;
     }
 
-    const targetEntry = flatData.entries[targetGlobalIndex];
     const targetPage = Math.floor(targetGlobalIndex / effectivePageSize) + 1;
     setTurnJumpInput(String(matchedSeq));
+    if (isServerPaged) {
+      setPendingScrollGlobalIndex(targetGlobalIndex);
+      goToPage(targetPage, {
+        notice: exactMatch
+          ? `已定位到第 ${formatNumber(matchedSeq)} 轮起始事件（第 ${formatNumber(targetPage)} 页）`
+          : `未找到第 ${formatNumber(parsed)} 轮，已定位至最接近的第 ${formatNumber(matchedSeq)} 轮`
+      });
+      return;
+    }
+    const targetEntry = flatData.entries[targetGlobalIndex];
     goToPage(targetPage, {
       scrollToEventId: targetEntry?.event.id ?? null,
       highlightEventId: targetEntry?.event.id ?? null,
@@ -331,6 +443,9 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
     setPageJumpInput(String(nextPage));
     setPageHistory([]);
     setJumpNotice(null);
+    if (isServerPaged && onRequestPage) {
+      onRequestPage(nextPage, nextSize);
+    }
     if (paneBodyRef.current) {
       paneBodyRef.current.scrollTop = 0;
     }
@@ -499,12 +614,15 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
               {isSelectedEventOnOtherPage && selectedEventPage !== null && selectedEventId && (
                 <button
                   className="btn btn-sm btn-primary"
-                  onClick={() =>
+                  onClick={() => {
+                    if (isServerPaged && selectedEventGlobalIndex >= 0) {
+                      setPendingScrollGlobalIndex(selectedEventGlobalIndex);
+                    }
                     goToPage(selectedEventPage, {
                       scrollToEventId: selectedEventId,
                       notice: `已回到当前选中事件（第 ${formatNumber(selectedEventPage)} 页）`
-                    })
-                  }
+                    });
+                  }}
                 >
                   定位选中事件 (第 {formatNumber(selectedEventPage)} 页)
                 </button>
@@ -513,12 +631,19 @@ export const SessionTimelineView: React.FC<SessionTimelineViewProps> = ({
               {unassignedStartPage !== null && !isViewingUnassigned && (
                 <button
                   className="btn btn-sm"
-                  onClick={() =>
+                  onClick={() => {
+                    if (isServerPaged) {
+                      setPendingScrollGlobalIndex(flatData.unassignedStartIndex);
+                      goToPage(unassignedStartPage, {
+                        notice: `已跳转至未归属事件起始位置（第 ${formatNumber(unassignedStartPage)} 页）`
+                      });
+                      return;
+                    }
                     goToPage(unassignedStartPage, {
                       scrollToEventId: flatData.entries[flatData.unassignedStartIndex]?.event.id ?? null,
                       notice: `已跳转至未归属事件起始位置（第 ${formatNumber(unassignedStartPage)} 页）`
-                    })
-                  }
+                    });
+                  }}
                 >
                   跳至未归属
                 </button>

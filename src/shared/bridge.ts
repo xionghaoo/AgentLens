@@ -42,6 +42,14 @@ export interface PickExportPathResult {
   displayName?: string;
 }
 
+export interface SessionTimelineQuery {
+  page?: number;
+  pageSize?: number;
+  comparableRequestsOnly?: boolean;
+  includeComparableRequests?: boolean;
+  locateEventId?: string | null;
+}
+
 export interface AgentLensBridge {
   probeSources(agents?: AgentType[]): Promise<ProbeCandidate[]>;
   pickDirectory(): Promise<PickDirectoryResult>;
@@ -61,7 +69,7 @@ export interface AgentLensBridge {
   controlJob(jobId: string, action: 'pause' | 'resume' | 'cancel'): Promise<boolean>;
   queryOverview(filter?: QueryFilter): Promise<OverviewResponse>;
   listSessions(query: SessionListQuery): Promise<PaginatedResult<SessionListItem>>;
-  getSessionTimeline(sessionId: string): Promise<SessionTimelineResponse>;
+  getSessionTimeline(sessionId: string, query?: SessionTimelineQuery): Promise<SessionTimelineResponse>;
   readEvidence(eventId: string, loadPreview?: boolean, previewBytes?: number): Promise<EvidenceDetailResponse>;
   queryUsage(query: UsageAnalyticsQuery): Promise<UsageAnalyticsResponse>;
   compareContext(req: ContextComparisonRequest): Promise<ContextComparisonResponse>;

@@ -4,6 +4,7 @@ import { formatLocalTime, formatNumber } from '../../shared/format';
 import type { AgentType, DiagnosticsSummary, ProbeCandidate, ScanRangeMode } from '../../shared/types';
 import { getBridge } from '../api/client';
 import { AgentBadge, CapabilityBadge, SourceStateBadge } from '../components/Badge';
+import { IndexMaintenanceCard } from '../components/IndexMaintenanceCard';
 
 interface SourcesDiagnosticsPageProps {
   refreshTick: number;
@@ -504,6 +505,8 @@ export const SourcesDiagnosticsPage: React.FC<SourcesDiagnosticsPageProps> = ({ 
           </div>
         )}
       </div>
+
+      <IndexMaintenanceCard refreshTick={refreshTick} />
 
       {/* Data cleanup / purge */}
       <div className="card" style={{ borderColor: '#fecaca' }}>

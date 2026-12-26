@@ -7,19 +7,22 @@ use super::line_reader::{compute_end_anchor_hash, read_jsonl_lines_from_file, Li
 use super::normalizer::{
     ingest_normalized_batch, load_purge_exclusions, record_diagnostic_issue, PurgeExclusionRow,
 };
-use super::path_guard::validate_path_within_root;
+use super::path_guard::{
+    resolve_approved_root, resolve_real_path_safe, validate_path_within_resolved_root, PathCheckResult,
+    ResolvedApprovedRoot,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
-use std::collections::HashSet;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 struct DiscoveredFile {
     real_path: PathBuf,
     relative_path: String,
     file_alias: String,
-    physical_id: String,
     size: u64,
     mtime_ms: i64,
     mtime_utc: String,
@@ -33,10 +36,75 @@ struct StoredFileRow {
     relative_path: String,
     file_alias: String,
     offset: i64,
+    file_size: i64,
+    mtime_utc: Option<String>,
     anchor_hash: Option<String>,
 }
 
-fn physical_file_id(path: &Path) -> anyhow::Result<String> {
+struct FileIndex {
+    by_physical_id: HashMap<String, StoredFileRow>,
+    by_relative_path: HashMap<String, StoredFileRow>,
+}
+
+impl FileIndex {
+    fn load(db: &Connection, source_id: &str) -> anyhow::Result<Self> {
+        let mut stmt = db.prepare(
+            "SELECT id, physical_id, generation, relative_path, file_alias, offset, file_size, mtime_utc, anchor_hash
+             FROM files WHERE source_id = ?1 AND active = 1 ORDER BY generation ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id], |row| {
+            Ok(StoredFileRow {
+                id: row.get(0)?,
+                physical_id: row.get(1)?,
+                generation: row.get(2)?,
+                relative_path: row.get(3)?,
+                file_alias: row.get(4)?,
+                offset: row.get(5)?,
+                file_size: row.get(6)?,
+                mtime_utc: row.get(7)?,
+                anchor_hash: row.get(8)?,
+            })
+        })?;
+        let mut index = Self {
+            by_physical_id: HashMap::new(),
+            by_relative_path: HashMap::new(),
+        };
+        for row in rows {
+            index.upsert(row?);
+        }
+        Ok(index)
+    }
+    fn upsert(&mut self, row: StoredFileRow) {
+        self.by_relative_path.insert(row.relative_path.clone(), row.clone());
+        self.by_physical_id.insert(row.physical_id.clone(), row);
+    }
+    fn remove(&mut self, row: &StoredFileRow) {
+        if self
+            .by_physical_id
+            .get(&row.physical_id)
+            .map(|stored| stored.id == row.id)
+            .unwrap_or(false)
+        {
+            self.by_physical_id.remove(&row.physical_id);
+        }
+        if self
+            .by_relative_path
+            .get(&row.relative_path)
+            .map(|stored| stored.id == row.id)
+            .unwrap_or(false)
+        {
+            self.by_relative_path.remove(&row.relative_path);
+        }
+    }
+    fn get_by_physical_id(&self, physical_id: &str) -> Option<StoredFileRow> {
+        self.by_physical_id.get(physical_id).cloned()
+    }
+    fn get_by_relative_path(&self, relative_path: &str) -> Option<StoredFileRow> {
+        self.by_relative_path.get(relative_path).cloned()
+    }
+}
+
+fn physical_file_id_from_handle(file: &File, path: &Path) -> anyhow::Result<String> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -64,7 +132,6 @@ fn physical_file_id(path: &Path) -> anyhow::Result<String> {
                 info: *mut ByHandleFileInformation,
             ) -> i32;
         }
-        let file = File::open(path)?;
         let mut info = ByHandleFileInformation {
             file_attributes: 0,
             creation_time: FileTime { low: 0, high: 0 },
@@ -87,14 +154,18 @@ fn physical_file_id(path: &Path) -> anyhow::Result<String> {
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = file;
         let meta = std::fs::metadata(path)?;
         Ok(format!("{}:{}", meta.dev(), meta.ino()))
     }
 }
 
-fn mtime_ms_and_utc(path: &Path) -> anyhow::Result<(i64, String)> {
-    let meta = std::fs::metadata(path)?;
+fn mtime_ms_and_utc_from_metadata(meta: &Metadata) -> anyhow::Result<(i64, String)> {
     let modified = meta.modified()?;
+    mtime_ms_and_utc_from_system_time(modified)
+}
+
+fn mtime_ms_and_utc_from_system_time(modified: SystemTime) -> anyhow::Result<(i64, String)> {
     let datetime: chrono::DateTime<chrono::Utc> = modified.into();
     Ok((
         datetime.timestamp_millis(),
@@ -102,32 +173,49 @@ fn mtime_ms_and_utc(path: &Path) -> anyhow::Result<(i64, String)> {
     ))
 }
 
-fn inspect_file(
+fn path_identity_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', std::path::MAIN_SEPARATOR_STR);
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn directory_visit_key(path: &Path) -> String {
+    let resolved = resolve_real_path_safe(path).unwrap_or_else(|| path.to_path_buf());
+    path_identity_key(&resolved)
+}
+
+fn record_path_denial(
     db: &Connection,
     source_id: &str,
-    root_path: &Path,
+    alias: Option<&str>,
+    check: &PathCheckResult,
+) -> anyhow::Result<()> {
+    if matches!(check.reason, Some("SYMLINK_BLOCKED") | Some("SOURCE_DENIED")) {
+        record_diagnostic_issue(
+            db,
+            source_id,
+            None,
+            alias,
+            None,
+            check.reason.unwrap_or("SOURCE_DENIED"),
+            "路径越界或符号链接指向授权目录之外，已拒绝访问",
+        )?;
+    }
+    Ok(())
+}
+
+fn inspect_discovered_file(
     adapter: &dyn AgentAdapter,
     cutoff_ms: Option<i64>,
-    candidate_path: &Path,
+    check: PathCheckResult,
+    meta: Metadata,
     discovered: &mut Vec<DiscoveredFile>,
+    seen_physical_paths: &mut HashSet<String>,
 ) -> anyhow::Result<()> {
-    let check = validate_path_within_root(root_path, candidate_path);
     if !check.allowed || check.resolved_path.is_none() || check.relative_path.is_none() {
-        if matches!(check.reason, Some("SYMLINK_BLOCKED") | Some("SOURCE_DENIED")) {
-            let alias = candidate_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown");
-            record_diagnostic_issue(
-                db,
-                source_id,
-                None,
-                Some(alias),
-                None,
-                check.reason.unwrap_or("SOURCE_DENIED"),
-                "路径越界或符号链接指向授权目录之外，已拒绝访问",
-            )?;
-        }
         return Ok(());
     }
     let relative_path = check.relative_path.unwrap();
@@ -135,66 +223,34 @@ fn inspect_file(
     if !adapter.matches_file(&relative_path) {
         return Ok(());
     }
-    match std::fs::metadata(&resolved) {
-        Ok(st) => {
-            if !st.is_file() {
-                return Ok(());
-            }
-            let (mtime_ms, mtime_utc) = mtime_ms_and_utc(&resolved)?;
-            if let Some(cutoff) = cutoff_ms {
-                if mtime_ms < cutoff {
-                    return Ok(());
-                }
-            }
-            let physical_id = match physical_file_id(&resolved) {
-                Ok(id) => id,
-                Err(err) => {
-                    record_diagnostic_issue(
-                        db,
-                        source_id,
-                        None,
-                        Some(&relative_path),
-                        None,
-                        "PERMISSION_DENIED",
-                        &format!("无法读取文件物理标识 ({})", err),
-                    )?;
-                    return Ok(());
-                }
-            };
-            discovered.push(DiscoveredFile {
-                real_path: resolved.clone(),
-                relative_path: relative_path.clone(),
-                file_alias: relative_path,
-                physical_id,
-                size: st.len(),
-                mtime_ms,
-                mtime_utc,
-            });
-        }
-        Err(err) => {
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-            ) {
-                record_diagnostic_issue(
-                    db,
-                    source_id,
-                    None,
-                    Some(&relative_path),
-                    None,
-                    "PERMISSION_DENIED",
-                    &format!("无法读取文件元数据 ({})", err),
-                )?;
-            }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let visit_key = path_identity_key(&resolved);
+    if !seen_physical_paths.insert(visit_key) {
+        return Ok(());
+    }
+    let (mtime_ms, mtime_utc) = mtime_ms_and_utc_from_metadata(&meta)?;
+    if let Some(cutoff) = cutoff_ms {
+        if mtime_ms < cutoff {
+            return Ok(());
         }
     }
+    discovered.push(DiscoveredFile {
+        real_path: resolved,
+        relative_path: relative_path.clone(),
+        file_alias: relative_path,
+        size: meta.len(),
+        mtime_ms,
+        mtime_utc,
+    });
     Ok(())
 }
 
 fn discover_source_files(
     db: &Connection,
     source_id: &str,
-    root_path: &Path,
+    root: &ResolvedApprovedRoot,
     adapter: &dyn AgentAdapter,
     range_mode: &str,
     scan_since_utc: Option<&str>,
@@ -207,14 +263,18 @@ fn discover_source_files(
     } else {
         Some(chrono::Utc::now().timestamp_millis() - DEFAULT_SCAN_DAYS * 86_400_000)
     };
-    let mut stack = vec![root_path.to_path_buf()];
+    let walk_root = root.root_real.clone();
+    let mut stack = vec![walk_root.clone()];
+    let mut visited_dirs = HashSet::new();
+    let mut seen_physical_paths = HashSet::new();
+    visited_dirs.insert(path_identity_key(&walk_root));
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
                     let rel = dir
-                        .strip_prefix(root_path)
+                        .strip_prefix(&walk_root)
                         .ok()
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .filter(|s| !s.is_empty())
@@ -239,7 +299,7 @@ fn discover_source_files(
                 Err(_) => continue,
             };
             if file_type.is_symlink() {
-                let check = validate_path_within_root(root_path, &full);
+                let check = validate_path_within_resolved_root(root, &full);
                 if !check.allowed {
                     record_diagnostic_issue(
                         db,
@@ -252,11 +312,23 @@ fn discover_source_files(
                     )?;
                     continue;
                 }
-                if let Some(resolved) = check.resolved_path {
+                if let Some(resolved) = check.resolved_path.clone() {
                     match std::fs::metadata(&resolved) {
-                        Ok(st) if st.is_dir() => stack.push(resolved),
+                        Ok(st) if st.is_dir() => {
+                            let key = directory_visit_key(&resolved);
+                            if visited_dirs.insert(key) {
+                                stack.push(resolved);
+                            }
+                        }
                         Ok(st) if st.is_file() => {
-                            inspect_file(db, source_id, root_path, adapter, cutoff_ms, &resolved, &mut discovered)?;
+                            inspect_discovered_file(
+                                adapter,
+                                cutoff_ms,
+                                check,
+                                st,
+                                &mut discovered,
+                                &mut seen_physical_paths,
+                            )?;
                         }
                         _ => {}
                     }
@@ -264,9 +336,63 @@ fn discover_source_files(
                 continue;
             }
             if file_type.is_dir() {
-                stack.push(full);
-            } else if file_type.is_file() {
-                inspect_file(db, source_id, root_path, adapter, cutoff_ms, &full, &mut discovered)?;
+                let check = validate_path_within_resolved_root(root, &full);
+                if !check.allowed {
+                    let alias = entry.file_name();
+                    record_path_denial(db, source_id, alias.to_str(), &check)?;
+                    continue;
+                }
+                if let Some(resolved) = check.resolved_path {
+                    match std::fs::metadata(&resolved) {
+                        Ok(st) if st.is_dir() => {
+                            let key = directory_visit_key(&resolved);
+                            if visited_dirs.insert(key) {
+                                stack.push(resolved);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if file_type.is_file() {
+                let check = validate_path_within_resolved_root(root, &full);
+                if !check.allowed {
+                    let alias = entry.file_name();
+                    record_path_denial(db, source_id, alias.to_str(), &check)?;
+                    continue;
+                }
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => match std::fs::metadata(&full) {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                            ) {
+                                record_diagnostic_issue(
+                                    db,
+                                    source_id,
+                                    None,
+                                    check.relative_path.as_deref(),
+                                    None,
+                                    "PERMISSION_DENIED",
+                                    &format!("无法读取文件元数据 ({})", err),
+                                )?;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                inspect_discovered_file(
+                    adapter,
+                    cutoff_ms,
+                    check,
+                    meta,
+                    &mut discovered,
+                    &mut seen_physical_paths,
+                )?;
             }
         }
     }
@@ -274,31 +400,16 @@ fn discover_source_files(
     Ok(discovered)
 }
 
-fn load_file_row(db: &Connection, sql: &str, params: impl rusqlite::Params) -> anyhow::Result<Option<StoredFileRow>> {
-    db.query_row(sql, params, |row| {
-        Ok(StoredFileRow {
-            id: row.get(0)?,
-            physical_id: row.get(1)?,
-            generation: row.get(2)?,
-            relative_path: row.get(3)?,
-            file_alias: row.get(4)?,
-            offset: row.get(5)?,
-            anchor_hash: row.get(6)?,
-        })
-    })
-    .optional()
-    .map_err(Into::into)
-}
-
 fn insert_file_generation(
     db: &Connection,
     source_id: &str,
     file: &DiscoveredFile,
+    physical_id: &str,
     generation: i64,
     overlap_isolated: i64,
 ) -> anyhow::Result<StoredFileRow> {
     let gen_s = generation.to_string();
-    let new_id = make_stable_id("fil", &[source_id, &file.physical_id, &gen_s]);
+    let new_id = make_stable_id("fil", &[source_id, physical_id, &gen_s]);
     db.execute(
         "INSERT INTO files
          (id, source_id, physical_id, generation, relative_path, file_alias, offset, file_size, mtime_utc, anchor_hash, anchor_offset, overlap_isolated, active, last_scanned_utc)
@@ -306,7 +417,7 @@ fn insert_file_generation(
         params![
             new_id,
             source_id,
-            file.physical_id,
+            physical_id,
             generation,
             file.relative_path,
             file.file_alias,
@@ -316,105 +427,122 @@ fn insert_file_generation(
             now_utc()
         ],
     )?;
-    load_file_row(
-        db,
-        "SELECT id, physical_id, generation, relative_path, file_alias, offset, anchor_hash FROM files WHERE id = ?1",
-        params![new_id],
-    )?
-    .ok_or_else(|| anyhow::anyhow!("failed to load newly inserted file row"))
+    Ok(StoredFileRow {
+        id: new_id,
+        physical_id: physical_id.to_string(),
+        generation,
+        relative_path: file.relative_path.clone(),
+        file_alias: file.file_alias.clone(),
+        offset: 0,
+        file_size: file.size as i64,
+        mtime_utc: Some(file.mtime_utc.clone()),
+        anchor_hash: None,
+    })
+}
+
+fn rotate_file_generation(
+    db: &mut Connection,
+    index: &mut FileIndex,
+    source_id: &str,
+    file: &DiscoveredFile,
+    physical_id: &str,
+    previous: &StoredFileRow,
+    code: &str,
+    message: &str,
+) -> anyhow::Result<StoredFileRow> {
+    let next_gen = previous.generation + 1;
+    let tx = db.transaction()?;
+    tx.execute("UPDATE files SET active = 0 WHERE id = ?1", params![previous.id])?;
+    let created = insert_file_generation(&tx, source_id, file, physical_id, next_gen, 1)?;
+    record_diagnostic_issue(
+        &tx,
+        source_id,
+        Some(&created.id),
+        Some(&file.file_alias),
+        Some(0),
+        code,
+        message,
+    )?;
+    tx.commit()?;
+    index.remove(previous);
+    index.upsert(created.clone());
+    Ok(created)
 }
 
 fn resolve_or_create_file_row(
     db: &mut Connection,
+    index: &mut FileIndex,
     source_id: &str,
     file_handle: &mut File,
     file: &DiscoveredFile,
+    physical_id: &str,
 ) -> anyhow::Result<StoredFileRow> {
-    let mut file_row = load_file_row(
-        db,
-        "SELECT id, physical_id, generation, relative_path, file_alias, offset, anchor_hash FROM files WHERE source_id = ?1 AND physical_id = ?2 AND active = 1 ORDER BY generation DESC LIMIT 1",
-        params![source_id, file.physical_id],
-    )?;
-    if file_row.is_none() {
-        let same_path = load_file_row(
-            db,
-            "SELECT id, physical_id, generation, relative_path, file_alias, offset, anchor_hash FROM files WHERE source_id = ?1 AND relative_path = ?2 AND active = 1 ORDER BY generation DESC LIMIT 1",
-            params![source_id, file.relative_path],
-        )?;
-        if let Some(same_path_row) = same_path {
-            let next_gen = same_path_row.generation + 1;
-            let tx = db.transaction()?;
-            tx.execute("UPDATE files SET active = 0 WHERE id = ?1", params![same_path_row.id])?;
-            let created = insert_file_generation(&tx, source_id, file, next_gen, 1)?;
-            record_diagnostic_issue(
-                &tx,
-                source_id,
-                Some(&created.id),
-                Some(&file.file_alias),
-                Some(0),
-                "FILE_REPLACED",
-                &format!(
-                    "文件物理标识变更，已从第 {} 代切换为第 {} 代并隔离重叠区间",
-                    same_path_row.generation, next_gen
-                ),
+    if let Some(mut row) = index.get_by_physical_id(physical_id) {
+        if row.relative_path != file.relative_path || row.file_alias != file.file_alias {
+            db.execute(
+                "UPDATE files SET relative_path = ?1, file_alias = ?2 WHERE id = ?3",
+                params![file.relative_path, file.file_alias, row.id],
             )?;
-            tx.commit()?;
-            return Ok(created);
+            index.remove(&row);
+            row.relative_path = file.relative_path.clone();
+            row.file_alias = file.file_alias.clone();
+            index.upsert(row.clone());
         }
-        return insert_file_generation(db, source_id, file, 1, 0);
-    }
-    let mut row = file_row.take().unwrap();
-    if row.relative_path != file.relative_path {
-        db.execute(
-            "UPDATE files SET relative_path = ?1, file_alias = ?2 WHERE id = ?3",
-            params![file.relative_path, file.file_alias, row.id],
-        )?;
-        row.relative_path = file.relative_path.clone();
-        row.file_alias = file.file_alias.clone();
-    }
-    if (file.size as i64) < row.offset {
-        let next_gen = row.generation + 1;
-        let tx = db.transaction()?;
-        tx.execute("UPDATE files SET active = 0 WHERE id = ?1", params![row.id])?;
-        let created = insert_file_generation(&tx, source_id, file, next_gen, 1)?;
-        record_diagnostic_issue(
-            &tx,
-            source_id,
-            Some(&created.id),
-            Some(&file.file_alias),
-            Some(0),
-            "FILE_TRUNCATED",
-            &format!(
-                "文件长度 ({}) 小于已提交偏移 ({})，已建立第 {} 代并重新读取",
-                file.size, row.offset, next_gen
-            ),
-        )?;
-        tx.commit()?;
-        return Ok(created);
-    }
-    if row.offset > 0 {
-        if let Some(anchor) = row.anchor_hash.as_ref() {
-            let current_anchor = compute_end_anchor_hash(file_handle, row.offset as u64)?;
-            if current_anchor.as_deref() != Some(anchor.as_str()) {
-                let next_gen = row.generation + 1;
-                let tx = db.transaction()?;
-                tx.execute("UPDATE files SET active = 0 WHERE id = ?1", params![row.id])?;
-                let created = insert_file_generation(&tx, source_id, file, next_gen, 1)?;
-                record_diagnostic_issue(
-                    &tx,
-                    source_id,
-                    Some(&created.id),
-                    Some(&file.file_alias),
-                    Some(0),
-                    "FILE_REPLACED",
-                    &format!("已读末端内容锚点校验不一致，已建立第 {} 代", next_gen),
-                )?;
-                tx.commit()?;
-                return Ok(created);
+        if (file.size as i64) < row.offset {
+            return rotate_file_generation(
+                db,
+                index,
+                source_id,
+                file,
+                physical_id,
+                &row,
+                "FILE_TRUNCATED",
+                &format!(
+                    "文件长度 ({}) 小于已提交偏移 ({})，已建立第 {} 代并重新读取",
+                    file.size,
+                    row.offset,
+                    row.generation + 1
+                ),
+            );
+        }
+        if row.offset > 0 {
+            if let Some(anchor) = row.anchor_hash.as_ref() {
+                let current_anchor = compute_end_anchor_hash(file_handle, row.offset as u64)?;
+                if current_anchor.as_deref() != Some(anchor.as_str()) {
+                    return rotate_file_generation(
+                        db,
+                        index,
+                        source_id,
+                        file,
+                        physical_id,
+                        &row,
+                        "FILE_REPLACED",
+                        &format!("已读末端内容锚点校验不一致，已建立第 {} 代", row.generation + 1),
+                    );
+                }
             }
         }
+        return Ok(row);
     }
-    Ok(row)
+    if let Some(same_path_row) = index.get_by_relative_path(&file.relative_path) {
+        return rotate_file_generation(
+            db,
+            index,
+            source_id,
+            file,
+            physical_id,
+            &same_path_row,
+            "FILE_REPLACED",
+            &format!(
+                "文件物理标识变更，已从第 {} 代切换为第 {} 代并隔离重叠区间",
+                same_path_row.generation,
+                same_path_row.generation + 1
+            ),
+        );
+    }
+    let created = insert_file_generation(db, source_id, file, physical_id, 1, 0)?;
+    index.upsert(created.clone());
+    Ok(created)
 }
 
 fn process_line_batch(
@@ -566,8 +694,44 @@ fn process_line_batch(
     Ok((events_ingested, error_count, affected, batch_end_offset))
 }
 
+fn file_snapshot_unchanged(file: &DiscoveredFile, row: &StoredFileRow) -> bool {
+    row.file_size == file.size as i64
+        && row.mtime_utc.as_deref() == Some(file.mtime_utc.as_str())
+        && row.relative_path == file.relative_path
+}
+
+fn can_skip_content_read(file: &DiscoveredFile, row: &StoredFileRow) -> bool {
+    if !file_snapshot_unchanged(file, row) {
+        return false;
+    }
+    if row.offset as u64 == file.size {
+        return true;
+    }
+    row.offset > 0 && (file.size as i64) > row.offset
+}
+
+fn persist_idle_file_metadata(
+    db: &Connection,
+    file: &DiscoveredFile,
+    file_row: &StoredFileRow,
+    file_size: u64,
+    observed_utc: &str,
+) -> anyhow::Result<()> {
+    if file_row.file_size == file_size as i64
+        && file_row.mtime_utc.as_deref() == Some(file.mtime_utc.as_str())
+    {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE files SET file_size = ?1, mtime_utc = ?2, last_scanned_utc = ?3 WHERE id = ?4",
+        params![file_size as i64, file.mtime_utc, observed_utc, file_row.id],
+    )?;
+    Ok(())
+}
+
 fn ingest_single_file(
     db: &mut Connection,
+    index: &mut FileIndex,
     source_id: &str,
     adapter: &dyn AgentAdapter,
     file: &DiscoveredFile,
@@ -577,6 +741,7 @@ fn ingest_single_file(
     scanned_files: u64,
     bytes_so_far: &mut u64,
     errors_so_far: &mut u64,
+    observed_utc: &str,
 ) -> anyhow::Result<(u64, u64, u64, HashSet<String>, bool)> {
     let mut affected = HashSet::new();
     let mut file_handle = match File::open(&file.real_path) {
@@ -595,13 +760,59 @@ fn ingest_single_file(
             return Ok((0, 0, 1, affected, false));
         }
     };
-    let file_row = resolve_or_create_file_row(db, source_id, &mut file_handle, file)?;
+    let live_meta = match file_handle.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            record_diagnostic_issue(
+                db,
+                source_id,
+                None,
+                Some(&file.file_alias),
+                None,
+                "PERMISSION_DENIED",
+                &format!("无法读取文件元数据 ({})", err),
+            )?;
+            *errors_so_far += 1;
+            return Ok((0, 0, 1, affected, false));
+        }
+    };
+    let (live_mtime_ms, live_mtime_utc) = mtime_ms_and_utc_from_metadata(&live_meta)?;
+    let mut live_file = file.clone();
+    live_file.size = live_meta.len();
+    live_file.mtime_ms = live_mtime_ms;
+    live_file.mtime_utc = live_mtime_utc;
+    let physical_id = match physical_file_id_from_handle(&file_handle, &live_file.real_path) {
+        Ok(id) => id,
+        Err(err) => {
+            record_diagnostic_issue(
+                db,
+                source_id,
+                None,
+                Some(&live_file.relative_path),
+                None,
+                "PERMISSION_DENIED",
+                &format!("无法读取文件物理标识 ({})", err),
+            )?;
+            *errors_so_far += 1;
+            return Ok((0, 0, 1, affected, false));
+        }
+    };
+    let file_row = resolve_or_create_file_row(
+        db,
+        index,
+        source_id,
+        &mut file_handle,
+        &live_file,
+        &physical_id,
+    )?;
+    if can_skip_content_read(&live_file, &file_row) {
+        return Ok((0, 0, 0, affected, false));
+    }
     let mut recorded_per_file_issue_codes = HashSet::new();
     let mut current_offset = file_row.offset as u64;
     let mut total_bytes_read = 0u64;
     let mut total_events = 0u64;
     let mut total_errors = 0u64;
-    let observed_utc = now_utc();
     loop {
         let read_res = read_jsonl_lines_from_file(
             &mut file_handle,
@@ -631,10 +842,7 @@ fn ingest_single_file(
             )?;
         }
         if read_res.items.is_empty() {
-            db.execute(
-                "UPDATE files SET file_size = ?1, mtime_utc = ?2, last_scanned_utc = ?3 WHERE id = ?4",
-                params![read_res.file_size as i64, file.mtime_utc, observed_utc, file_row.id],
-            )?;
+            persist_idle_file_metadata(db, &live_file, &file_row, read_res.file_size, observed_utc)?;
             break;
         }
         let (events, errors, sessions, batch_end) = process_line_batch(
@@ -642,11 +850,11 @@ fn ingest_single_file(
             source_id,
             adapter,
             &mut file_handle,
-            file,
+            &live_file,
             &file_row,
             &read_res.items,
             read_res.file_size,
-            &observed_utc,
+            observed_utc,
             purge_exclusions,
             &mut recorded_per_file_issue_codes,
             secret,
@@ -664,6 +872,13 @@ fn ingest_single_file(
         if read_res.eof {
             break;
         }
+    }
+    if let Some(updated) = index.get_by_physical_id(&physical_id) {
+        let mut next = updated;
+        next.offset = current_offset as i64;
+        next.file_size = live_file.size as i64;
+        next.mtime_utc = Some(live_file.mtime_utc.clone());
+        index.upsert(next);
     }
     Ok((total_bytes_read, total_events, total_errors, affected, false))
 }
@@ -738,22 +953,30 @@ pub fn scan_source(
             "paused": false
         }));
     }
+    let Some(resolved_input) = resolve_approved_root(&root_path) else {
+        anyhow::bail!("SOURCE_DENIED:{}", source_id);
+    };
+    let Some(root) = resolve_approved_root(&resolved_input.root_real) else {
+        anyhow::bail!("SOURCE_DENIED:{}", source_id);
+    };
     let files = discover_source_files(
         db,
         source_id,
-        &root_path,
+        &root,
         adapter.as_ref(),
         &scan_range_mode,
         scan_since_utc.as_deref(),
     )?;
     let purge_exclusions = load_purge_exclusions(db, source_id)?;
     let secret = load_or_create_hmac_secret(db)?;
+    let mut file_index = FileIndex::load(db, source_id)?;
     let mut scanned_files = 0u64;
     let mut total_bytes_read = 0u64;
     let mut total_events = 0u64;
     let mut total_errors = 0u64;
     let mut affected = HashSet::new();
     let mut cancelled = false;
+    let observed_utc = now_utc();
     if !progress(0, 0, 0) {
         cancelled = true;
     }
@@ -765,6 +988,7 @@ pub fn scan_source(
             }
             let (bytes, events, errors, sessions, file_cancelled) = ingest_single_file(
                 db,
+                &mut file_index,
                 source_id,
                 adapter.as_ref(),
                 file,
@@ -774,6 +998,7 @@ pub fn scan_source(
                 scanned_files,
                 &mut total_bytes_read,
                 &mut total_errors,
+                &observed_utc,
             )?;
             let _ = (bytes, errors);
             total_events += events;
@@ -811,4 +1036,457 @@ pub fn scan_source(
         "cancelled": cancelled,
         "paused": false
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_source;
+    use crate::db;
+    use rusqlite::Connection;
+    use serde_json::Value;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CAPABILITIES_JSON: &str = r#"{"historyAndIncremental":"available","turnsAndRequests":"available","usageMetrics":"available","toolsAndMcp":"available","contextWindow":"partial","skillsAndFiles":"partial","notes":[]}"#;
+
+    struct TempWorkspace {
+        root: PathBuf,
+        db_path: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn create(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("agentlens-scan-{prefix}-{nanos}"));
+            fs::create_dir_all(&root).expect("temp workspace");
+            let db_path = root.join("agentlens.db");
+            Self { root, db_path }
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn insert_source(conn: &Connection, source_id: &str, agent: &str, real_root: &Path) {
+        conn.execute(
+            "INSERT INTO sources
+             (id, agent, root_alias, adapter_version, capabilities_json, state, scan_range_mode, scan_since_utc, created_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 'all', NULL, ?6)",
+            rusqlite::params![
+                source_id,
+                agent,
+                format!("{agent} · synthetic"),
+                "cursor-v1.1.0",
+                CAPABILITIES_JSON,
+                "2026-12-22T00:00:00.000Z"
+            ],
+        )
+        .expect("insert source");
+        conn.execute(
+            "INSERT INTO source_paths (source_id, real_root_path) VALUES (?1, ?2)",
+            rusqlite::params![source_id, real_root.to_string_lossy().as_ref()],
+        )
+        .expect("insert source path");
+    }
+
+    fn cursor_line(session_id: &str, role: &str, text: &str, timestamp: &str) -> String {
+        format!(
+            "{{\"role\":\"{role}\",\"text\":\"{text}\",\"timestamp\":\"{timestamp}\",\"session_id\":\"{session_id}\"}}"
+        )
+    }
+
+    fn write_cursor_transcript(path: &Path, session_id: &str, lines: &[(&str, &str, &str)]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("parent dir");
+        }
+        let body = lines
+            .iter()
+            .map(|(role, text, timestamp)| cursor_line(session_id, role, text, timestamp))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(path, format!("{body}\n")).expect("write transcript");
+    }
+
+    fn scan(conn: &mut Connection, source_id: &str) -> Value {
+        scan_source(conn, source_id, false, &mut |_a, _b, _c| true).expect("scan")
+    }
+
+    fn json_u64(value: &Value, key: &str) -> u64 {
+        value.get(key).and_then(Value::as_u64).unwrap_or(0)
+    }
+
+    fn count_events(conn: &Connection, source_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE source_id = ?1",
+            [source_id],
+            |row| row.get(0),
+        )
+        .expect("count events")
+    }
+
+    fn active_generation(conn: &Connection, source_id: &str, relative_path: &str) -> i64 {
+        conn.query_row(
+            "SELECT generation FROM files WHERE source_id = ?1 AND relative_path = ?2 AND active = 1",
+            rusqlite::params![source_id, relative_path],
+            |row| row.get(0),
+        )
+        .expect("generation")
+    }
+
+    fn issue_count(conn: &Connection, source_id: &str, code: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM issues WHERE source_id = ?1 AND code = ?2",
+            rusqlite::params![source_id, code],
+            |row| row.get(0),
+        )
+        .expect("issue count")
+    }
+
+    #[test]
+    fn unchanged_rescan_reads_zero_bytes_and_keeps_event_count() {
+        let ws = TempWorkspace::create("unchanged");
+        let cursor_root = ws.root.join("cursor");
+        for index in 0..24 {
+            let path = cursor_root
+                .join(format!("proj{index}"))
+                .join("agent-transcripts")
+                .join(format!("t{index}.jsonl"));
+            write_cursor_transcript(
+                &path,
+                &format!("ses_unchanged_{index}"),
+                &[
+                    ("user", "hello", "2026-12-22T10:00:00.000Z"),
+                    ("assistant", "world", "2026-12-22T10:00:01.000Z"),
+                ],
+            );
+        }
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_unchanged";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        let first = scan(&mut conn, source_id);
+        assert!(json_u64(&first, "bytesRead") > 0);
+        let events_after_first = count_events(&conn, source_id);
+        assert!(events_after_first >= 24);
+        let second = scan(&mut conn, source_id);
+        assert_eq!(json_u64(&second, "bytesRead"), 0);
+        assert_eq!(json_u64(&second, "eventsIngested"), 0);
+        assert_eq!(count_events(&conn, source_id), events_after_first);
+        assert_eq!(json_u64(&second, "scannedFiles"), 24);
+    }
+
+    #[test]
+    fn append_only_reads_new_bytes_once() {
+        let ws = TempWorkspace::create("append");
+        let cursor_root = ws.root.join("cursor");
+        let path = cursor_root
+            .join("projA")
+            .join("agent-transcripts")
+            .join("append.jsonl");
+        write_cursor_transcript(
+            &path,
+            "ses_append",
+            &[("user", "first", "2026-12-22T10:00:00.000Z")],
+        );
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_append";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        scan(&mut conn, source_id);
+        let events_after_first = count_events(&conn, source_id);
+        let mut existing = fs::read_to_string(&path).expect("read transcript");
+        existing.push_str(&cursor_line(
+            "ses_append",
+            "assistant",
+            "second",
+            "2026-12-22T10:00:02.000Z",
+        ));
+        existing.push('\n');
+        fs::write(&path, existing).expect("append transcript");
+        let second = scan(&mut conn, source_id);
+        assert!(json_u64(&second, "bytesRead") > 0);
+        assert!(count_events(&conn, source_id) > events_after_first);
+        let events_after_append = count_events(&conn, source_id);
+        let third = scan(&mut conn, source_id);
+        assert_eq!(json_u64(&third, "bytesRead"), 0);
+        assert_eq!(count_events(&conn, source_id), events_after_append);
+    }
+
+    #[test]
+    fn truncation_creates_new_generation() {
+        let ws = TempWorkspace::create("truncate");
+        let cursor_root = ws.root.join("cursor");
+        let path = cursor_root
+            .join("projT")
+            .join("agent-transcripts")
+            .join("truncate.jsonl");
+        write_cursor_transcript(
+            &path,
+            "ses_truncate",
+            &[
+                ("user", "keep-me-long-enough", "2026-12-22T10:00:00.000Z"),
+                ("assistant", "drop-this-line-too", "2026-12-22T10:00:01.000Z"),
+            ],
+        );
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_truncate";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        scan(&mut conn, source_id);
+        write_cursor_transcript(
+            &path,
+            "ses_truncate",
+            &[("user", "short", "2026-12-22T10:00:03.000Z")],
+        );
+        scan(&mut conn, source_id);
+        assert_eq!(
+            active_generation(&conn, source_id, "projT/agent-transcripts/truncate.jsonl"),
+            2
+        );
+        assert!(issue_count(&conn, source_id, "FILE_TRUNCATED") >= 1);
+    }
+
+    #[test]
+    fn same_length_replace_detects_anchor_mismatch() {
+        let ws = TempWorkspace::create("replace");
+        let cursor_root = ws.root.join("cursor");
+        let path = cursor_root
+            .join("projR")
+            .join("agent-transcripts")
+            .join("replace.jsonl");
+        let original = format!(
+            "{}\n",
+            cursor_line("ses_replace", "user", "original-bytes", "2026-12-22T10:00:00.000Z")
+        );
+        fs::create_dir_all(path.parent().unwrap()).expect("parent");
+        fs::write(&path, &original).expect("write original");
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_replace";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        scan(&mut conn, source_id);
+        let replacement_line = cursor_line("ses_replace", "user", "replaced-bytes", "2026-12-22T10:00:00.000Z");
+        let mut replacement = replacement_line;
+        if replacement.len() < original.len() - 1 {
+            replacement.push_str(&"x".repeat(original.len() - 1 - replacement.len()));
+        }
+        replacement.truncate(original.len() - 1);
+        replacement.push('\n');
+        assert_eq!(replacement.len(), original.len());
+        fs::write(&path, replacement).expect("write replacement");
+        scan(&mut conn, source_id);
+        assert_eq!(
+            active_generation(&conn, source_id, "projR/agent-transcripts/replace.jsonl"),
+            2
+        );
+        assert!(issue_count(&conn, source_id, "FILE_REPLACED") >= 1);
+    }
+
+    #[test]
+    fn nested_relative_paths_are_stored_and_outside_files_are_ignored() {
+        let ws = TempWorkspace::create("paths");
+        let cursor_root = ws.root.join("cursor");
+        let inside = cursor_root
+            .join("projP")
+            .join("agent-transcripts")
+            .join("nested.jsonl");
+        write_cursor_transcript(
+            &inside,
+            "ses_nested",
+            &[("user", "inside", "2026-12-22T10:00:00.000Z")],
+        );
+        let outside = ws.root.join("outside").join("secret.jsonl");
+        write_cursor_transcript(
+            &outside,
+            "ses_outside",
+            &[("user", "MUST_NEVER_BE_READ", "2026-12-22T10:00:00.000Z")],
+        );
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_paths";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        scan(&mut conn, source_id);
+        let stored_path: String = conn
+            .query_row(
+                "SELECT relative_path FROM files WHERE source_id = ?1 AND active = 1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .expect("relative path");
+        assert_eq!(stored_path, "projP/agent-transcripts/nested.jsonl");
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE source_id = ?1 AND external_id = ?2",
+                rusqlite::params![source_id, "ses_outside"],
+                |row| row.get(0),
+            )
+            .expect("leaked sessions");
+        assert_eq!(leaked, 0);
+        let file_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE source_id = ?1 AND active = 1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .expect("file count");
+        assert_eq!(file_count, 1);
+        let escaped = cursor_root.join("escape.jsonl");
+        let linked = create_file_symlink(&outside, &escaped);
+        if linked {
+            scan(&mut conn, source_id);
+            let leaked_after_link: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE source_id = ?1 AND external_id = ?2",
+                    rusqlite::params![source_id, "ses_outside"],
+                    |row| row.get(0),
+                )
+                .expect("leaked sessions after symlink");
+            assert_eq!(leaked_after_link, 0);
+            assert!(issue_count(&conn, source_id, "SYMLINK_BLOCKED") >= 1);
+        }
+    }
+
+    fn create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    fn create_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn external_directory_link_is_blocked_and_outside_files_are_ignored() {
+        let ws = TempWorkspace::create("extdir");
+        let cursor_root = ws.root.join("cursor");
+        let inside = cursor_root
+            .join("projD")
+            .join("agent-transcripts")
+            .join("inside.jsonl");
+        write_cursor_transcript(
+            &inside,
+            "ses_inside_dir",
+            &[("user", "inside", "2026-12-22T10:00:00.000Z")],
+        );
+        let outside_dir = ws.root.join("outside-dir");
+        let outside = outside_dir
+            .join("agent-transcripts")
+            .join("secret.jsonl");
+        write_cursor_transcript(
+            &outside,
+            "ses_outside_dir",
+            &[("user", "MUST_NEVER_BE_READ", "2026-12-22T10:00:00.000Z")],
+        );
+        let linked_dir = cursor_root.join("escape-dir");
+        if !create_dir_link(&outside_dir, &linked_dir) {
+            return;
+        }
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_extdir";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        scan(&mut conn, source_id);
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE source_id = ?1 AND external_id = ?2",
+                rusqlite::params![source_id, "ses_outside_dir"],
+                |row| row.get(0),
+            )
+            .expect("leaked sessions");
+        assert_eq!(leaked, 0);
+        let stored_path: String = conn
+            .query_row(
+                "SELECT relative_path FROM files WHERE source_id = ?1 AND active = 1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .expect("relative path");
+        assert_eq!(stored_path, "projD/agent-transcripts/inside.jsonl");
+        assert!(issue_count(&conn, source_id, "SYMLINK_BLOCKED") >= 1);
+    }
+
+    #[test]
+    fn internal_directory_link_cycle_does_not_reingest() {
+        let ws = TempWorkspace::create("dircycle");
+        let cursor_root = ws.root.join("cursor");
+        let inside = cursor_root
+            .join("projC")
+            .join("agent-transcripts")
+            .join("cycle.jsonl");
+        write_cursor_transcript(
+            &inside,
+            "ses_cycle",
+            &[("user", "cycle", "2026-12-22T10:00:00.000Z")],
+        );
+        let loop_link = cursor_root.join("loop-back");
+        if !create_dir_link(&cursor_root, &loop_link) {
+            return;
+        }
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        let source_id = "src_scan_dircycle";
+        insert_source(&conn, source_id, "cursor", &cursor_root);
+        let result = scan(&mut conn, source_id);
+        assert_eq!(json_u64(&result, "scannedFiles"), 1);
+        let file_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE source_id = ?1 AND active = 1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .expect("file count");
+        assert_eq!(file_count, 1);
+    }
+
+    #[test]
+    fn missing_source_path_is_denied() {
+        let ws = TempWorkspace::create("denied");
+        let mut conn = db::open(&ws.db_path).expect("open db");
+        conn.execute(
+            "INSERT INTO sources
+             (id, agent, root_alias, adapter_version, capabilities_json, state, scan_range_mode, scan_since_utc, created_utc)
+             VALUES (?1, 'cursor', 'CURSOR · denied', 'cursor-v1.1.0', ?2, 'active', 'all', NULL, ?3)",
+            rusqlite::params!["src_scan_denied", CAPABILITIES_JSON, "2026-12-22T00:00:00.000Z"],
+        )
+        .expect("insert source");
+        let err = scan_source(&mut conn, "src_scan_denied", false, &mut |_a, _b, _c| true)
+            .expect_err("denied");
+        assert!(err.to_string().contains("SOURCE_DENIED"));
+    }
 }

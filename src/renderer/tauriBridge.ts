@@ -1,4 +1,4 @@
-import type { AgentLensBridge } from '../shared/bridge';
+import type { AgentLensBridge, SessionTimelineQuery } from '../shared/bridge';
 import type {
   AgentType,
   ContextComparisonRequest,
@@ -98,7 +98,8 @@ function createTauriBridge(): AgentLensBridge {
       invokeIpc('control_job', { jobId, action }),
     queryOverview: (filter: QueryFilter = {}) => invokeIpc('query_overview', { filter }),
     listSessions: (query: SessionListQuery) => invokeIpc('list_sessions', query),
-    getSessionTimeline: (sessionId: string) => invokeIpc('get_session_timeline', { sessionId }),
+    getSessionTimeline: (sessionId: string, query?: SessionTimelineQuery) =>
+      invokeIpc('get_session_timeline', { sessionId, ...(query ?? {}) }),
     readEvidence: (eventId: string, loadPreview = false, previewBytes?: number) =>
       invokeIpc('read_evidence', { eventId, loadPreview, previewBytes }),
     queryUsage: (query: UsageAnalyticsQuery) => invokeIpc('query_usage', query),

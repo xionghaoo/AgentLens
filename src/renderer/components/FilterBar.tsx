@@ -1,7 +1,17 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { getLocalTimezone } from '../../shared/format';
-import { localInclusiveDaysToUtcRange, utcRangeToLocalDayInputs } from '../../shared/localDay';
+import {
+  applyQuickDatePreset,
+  localInclusiveDaysToUtcRange,
+  matchQuickDatePreset,
+  QUICK_DATE_PRESET_IDS,
+  QUICK_DATE_PRESET_LABELS,
+  rememberQuickDatePreset,
+  utcRangeToLocalDayInputs,
+  type QuickDatePresetId
+} from '../../shared/localDay';
 import type { AgentType, QueryFilter } from '../../shared/types';
+import './filterBarQuickDates.css';
 
 interface FilterBarProps {
   filter: QueryFilter;
@@ -30,9 +40,14 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 }) => {
   const timezone = resolveBarTimezone(filter);
   const dayInputs = utcRangeToLocalDayInputs(filter.startUtc, filter.endUtc, timezone);
+  const selectedQuickDatePreset = useMemo(
+    () => matchQuickDatePreset(filter, timezone, Date.now()),
+    [filter, timezone]
+  );
   const update = (patch: Partial<QueryFilter>) => onChange({ ...filter, timezone, ...patch });
 
   const applyStartDay = (dayKey: string) => {
+    rememberQuickDatePreset(null);
     const range = localInclusiveDaysToUtcRange(dayKey || null, dayInputs.endDay || null, timezone);
     update({
       startUtc: range.startUtc,
@@ -42,6 +57,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   };
 
   const applyEndDay = (dayKey: string) => {
+    rememberQuickDatePreset(null);
     const range = localInclusiveDaysToUtcRange(dayInputs.startDay || null, dayKey || null, timezone);
     update({
       startUtc: dayInputs.startDay ? range.startUtc : filter.startUtc,
@@ -50,8 +66,30 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     });
   };
 
+  const applyQuickDate = (preset: QuickDatePresetId) => {
+    onChange(applyQuickDatePreset(filter, preset, timezone, Date.now()));
+  };
+
   return (
     <div className="filter-bar">
+      <div className="filter-quick-dates" role="group" aria-label="快捷日期筛选">
+        <span className="filter-quick-dates-label">快捷日期</span>
+        {QUICK_DATE_PRESET_IDS.map((preset) => {
+          const isSelected = selectedQuickDatePreset === preset;
+          return (
+            <button
+              key={preset}
+              type="button"
+              className={`filter-quick-date${isSelected ? ' is-selected' : ''}`}
+              aria-pressed={isSelected}
+              onClick={() => applyQuickDate(preset)}
+            >
+              {QUICK_DATE_PRESET_LABELS[preset]}
+            </button>
+          );
+        })}
+      </div>
+
       <label className="filter-group">
         <span>客户端</span>
         <select
@@ -119,13 +157,14 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         <input
           type="checkbox"
           checked={Boolean(filter.undatedOnly)}
-          onChange={(e) =>
+          onChange={(e) => {
+            rememberQuickDatePreset(null);
             update({
               undatedOnly: e.target.checked,
               startUtc: e.target.checked ? null : filter.startUtc,
               endUtc: e.target.checked ? null : filter.endUtc
-            })
-          }
+            });
+          }}
         />
         <span>仅看未定日期</span>
       </label>
@@ -143,7 +182,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
       <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
         <button
           className="btn btn-sm"
-          onClick={() =>
+          onClick={() => {
+            rememberQuickDatePreset('all');
             onChange({
               agent: 'all',
               sourceId: 'all',
@@ -155,8 +195,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               timezone,
               undatedOnly: false,
               search: ''
-            })
-          }
+            });
+          }}
         >
           重置筛选
         </button>

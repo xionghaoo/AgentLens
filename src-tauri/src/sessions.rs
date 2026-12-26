@@ -1,15 +1,49 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, bail};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 const DEFAULT_PAGE_LIMIT: i64 = 50;
 const MAX_PAGE_LIMIT: i64 = 200;
+const DEFAULT_TIMELINE_PAGE_SIZE: i64 = 200;
+const MAX_TIMELINE_PAGE_SIZE: i64 = 200;
 const TOKENIZER_FALLBACK_ID: &str = "utf8_char_approx_v1";
 const CONTEXT_ITEM_CHUNK_SIZE: usize = 500;
+const TIMELINE_EVENT_ID_CHUNK_SIZE: usize = 200;
+const TIMELINE_PAGE_CACHE_MAX_SESSIONS: usize = 2;
+#[cfg(test)]
+const TIMELINE_QA_COMPARE_PAGE_SIZE: i64 = 1000;
+
+const TIMELINE_WITHIN_TURN_ORDER_SQL: &str = "CASE WHEN e.time_utc IS NULL THEN 1 ELSE 0 END ASC,
+           e.time_utc ASC,
+           f.generation ASC,
+           e.offset ASC,
+           e.ordinal ASC,
+           e.id ASC";
+
+const TIMELINE_GLOBAL_ORDER_SQL: &str = "CASE WHEN e.time_utc IS NULL THEN 1 ELSE 0 END ASC,
+           e.time_utc ASC,
+           f.generation ASC,
+           e.offset ASC,
+           e.ordinal ASC,
+           e.id ASC";
+
+#[cfg(test)]
+const TIMELINE_DISPLAY_ORDER_SQL: &str = "CASE WHEN t.sequence IS NULL THEN 1 ELSE 0 END ASC,
+           t.sequence ASC,
+           CASE WHEN e.time_utc IS NULL THEN 1 ELSE 0 END ASC,
+           e.time_utc ASC,
+           f.generation ASC,
+           e.offset ASC,
+           e.ordinal ASC,
+           e.id ASC";
 
 const LATEST_REQUEST_INPUT_SUBQUERY: &str = "(
   SELECT uf.total_input_value
@@ -203,6 +237,21 @@ fn list_sessions(db: &mut Connection, p: &Value) -> anyhow::Result<Value> {
 }
 
 fn get_session_timeline(db: &mut Connection, p: &Value) -> anyhow::Result<Value> {
+    let query = if p.is_object() { p } else { &Value::Null };
+    let comparable_only =
+        json_bool(query, "comparableRequestsOnly", "comparable_requests_only").unwrap_or(false);
+    let page = json_i64(query, "page", "page");
+    let page_size = json_i64(query, "pageSize", "page_size");
+    if comparable_only {
+        return get_session_timeline_comparable_only(db, query);
+    }
+    if page.is_some() || page_size.is_some() {
+        return get_session_timeline_page(db, query);
+    }
+    get_session_timeline_full(db, query)
+}
+
+fn get_session_timeline_full(db: &mut Connection, p: &Value) -> anyhow::Result<Value> {
     let session_id = json_str(p, "sessionId", "session_id")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("SESSION_NOT_FOUND:"))?;
@@ -358,7 +407,7 @@ fn get_session_timeline(db: &mut Connection, p: &Value) -> anyhow::Result<Value>
              FROM events e
              JOIN files f ON f.id = e.file_id
              WHERE e.session_id = ?
-             ORDER BY CASE WHEN e.time_utc IS NULL THEN 1 ELSE 0 END ASC, e.time_utc ASC, f.generation ASC, e.offset ASC, e.ordinal ASC",
+             ORDER BY CASE WHEN e.time_utc IS NULL THEN 1 ELSE 0 END ASC, e.time_utc ASC, f.generation ASC, e.offset ASC, e.ordinal ASC, e.id ASC",
         )?;
         let rows = stmt.query_map([&session_id], map_event_row)?;
         for row in rows {
@@ -444,7 +493,1076 @@ fn get_session_timeline(db: &mut Connection, p: &Value) -> anyhow::Result<Value>
         turns,
         unassigned_events,
         comparable_requests,
+        event_count: None,
+        comparable_request_count: None,
+        pagination: None,
+        turn_index: None,
     })?)
+}
+
+fn get_session_timeline_comparable_only(db: &mut Connection, p: &Value) -> anyhow::Result<Value> {
+    let session_id = require_session_id(p)?;
+    let session = load_timeline_session(db, &session_id)?;
+    let child_sessions = load_timeline_child_sessions(db, &session_id)?;
+    let event_count = count_session_events(db, &session_id)?;
+    let comparable_requests = load_comparable_requests(db, &session_id, session.model.as_deref())?;
+    let comparable_request_count = comparable_requests.len() as i64;
+    Ok(serde_json::to_value(SessionTimelineResponse {
+        session,
+        child_sessions,
+        turns: Vec::new(),
+        unassigned_events: Vec::new(),
+        comparable_requests,
+        event_count: Some(event_count),
+        comparable_request_count: Some(comparable_request_count),
+        pagination: None,
+        turn_index: None,
+    })?)
+}
+
+fn get_session_timeline_page(db: &mut Connection, p: &Value) -> anyhow::Result<Value> {
+    let session_id = require_session_id(p)?;
+    let page_size = clamp_timeline_page_size(json_i64(p, "pageSize", "page_size"));
+    let requested_page = json_i64(p, "page", "page").unwrap_or(1).max(1);
+    let locate_event_id = json_nonempty_str(p, "locateEventId", "locate_event_id");
+    let include_comparable =
+        json_bool(p, "includeComparableRequests", "include_comparable_requests").unwrap_or(false);
+    with_timeline_page_cache(db, &session_id, |cache| {
+        render_session_timeline_page(
+            cache,
+            db,
+            &session_id,
+            page_size,
+            requested_page,
+            locate_event_id.as_deref(),
+            include_comparable,
+        )
+    })
+}
+
+fn with_timeline_page_cache<T>(
+    db: &Connection,
+    session_id: &str,
+    use_cache: impl FnOnce(&TimelinePageCache) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let lookup = timeline_cache_lookup(db);
+    let mut cache_guard = lock_timeline_page_cache();
+    if let Some(lookup_key) = lookup.as_ref() {
+        if reuse_timeline_page_cache(&mut cache_guard, lookup_key, session_id) {
+            let cache = cache_guard.last().expect("timeline cache entry");
+            return use_cache(cache);
+        }
+    }
+    let observer_snapshot = lookup
+        .as_ref()
+        .and_then(open_timeline_observer_snapshot);
+    let built = build_timeline_page_cache(db, session_id)?;
+    if let (Some(lookup_key), Some((observer, version_before))) = (lookup, observer_snapshot) {
+        if let Some(data_version) =
+            finish_timeline_observer_snapshot(&lookup_key, &observer, version_before)
+        {
+            store_timeline_page_cache(
+                &mut cache_guard,
+                lookup_key,
+                built,
+                observer,
+                data_version,
+            );
+            let cache = cache_guard.last().expect("timeline cache entry");
+            return use_cache(cache);
+        }
+        drop(cache_guard);
+        return use_cache(&built);
+    }
+    drop(cache_guard);
+    use_cache(&built)
+}
+
+fn render_session_timeline_page(
+    cache: &TimelinePageCache,
+    db: &Connection,
+    session_id: &str,
+    page_size: i64,
+    requested_page: i64,
+    locate_event_id: Option<&str>,
+    include_comparable: bool,
+) -> anyhow::Result<Value> {
+    let total_events = cache.total_events;
+    let total_pages = timeline_total_pages(total_events, page_size);
+    let page = requested_page.min(total_pages);
+    let start_index = (page - 1) * page_size;
+    let (turn_index, turn_event_count, unassigned_event_count, unassigned_start_index) =
+        build_turn_index(&cache.turns, &cache.turn_event_counts, total_events);
+    let page_event_ids = collect_timeline_page_event_ids(cache, start_index, page_size);
+    let page_rows = load_events_by_ordered_ids(db, &page_event_ids)?;
+    let mut usage_by_event = load_usage_for_event_ids(db, &page_event_ids)?;
+    let mut tools_by_event = load_tool_calls_for_event_ids(db, session_id, &page_event_ids)?;
+    let turn_lookup: HashMap<String, TimelineTurnRow> = cache
+        .turns
+        .iter()
+        .map(|turn| (turn.id.clone(), turn.clone()))
+        .collect();
+    let mut turns: Vec<TimelineTurnGroup> = Vec::new();
+    let mut page_turn_index: HashMap<String, usize> = HashMap::new();
+    let mut unassigned_events: Vec<TimelineEventItem> = Vec::new();
+    for event_row in page_rows {
+        let usage = usage_by_event.remove(&event_row.id);
+        let tool_calls = tools_by_event.remove(&event_row.id).unwrap_or_default();
+        let turn_id = event_row.turn_id.clone();
+        let item = map_timeline_event_item(event_row, usage, tool_calls);
+        if let Some(assigned_turn_id) = turn_id.as_ref() {
+            if let Some(turn_meta) = turn_lookup.get(assigned_turn_id) {
+                if let Some(idx) = page_turn_index.get(assigned_turn_id) {
+                    turns[*idx].events.push(item);
+                    continue;
+                }
+                page_turn_index.insert(assigned_turn_id.clone(), turns.len());
+                turns.push(TimelineTurnGroup {
+                    turn_id: turn_meta.id.clone(),
+                    external_id: turn_meta.external_id.clone(),
+                    sequence: turn_meta.sequence,
+                    status: turn_meta.status.clone(),
+                    basis: turn_meta.basis.clone(),
+                    started_at_utc: turn_meta.start_utc.clone(),
+                    ended_at_utc: turn_meta.end_utc.clone(),
+                    events: vec![item],
+                });
+                continue;
+            }
+        }
+        unassigned_events.push(item);
+    }
+    let session = cache.session.clone();
+    let child_sessions = cache.child_sessions.clone();
+    let comparable_requests = if include_comparable {
+        load_comparable_requests(db, session_id, session.model.as_deref())?
+    } else {
+        Vec::new()
+    };
+    let comparable_request_count = if include_comparable {
+        comparable_requests.len() as i64
+    } else {
+        cache.comparable_request_count
+    };
+    let selected_event_global_index = locate_event_id
+        .and_then(|event_id| locate_timeline_event_index_cached(cache, event_id));
+    let selected_event_page = selected_event_global_index.map(|idx| (idx / page_size) + 1);
+    let end_index = start_index + page_event_ids.len() as i64;
+    Ok(serde_json::to_value(SessionTimelineResponse {
+        session,
+        child_sessions,
+        turns,
+        unassigned_events,
+        comparable_requests,
+        event_count: Some(total_events),
+        comparable_request_count: Some(comparable_request_count),
+        pagination: Some(TimelinePagination {
+            page,
+            page_size,
+            total_events,
+            total_pages,
+            start_index,
+            end_index,
+            turn_event_count,
+            unassigned_event_count,
+            unassigned_start_index,
+            selected_event_global_index,
+            selected_event_page,
+        }),
+        turn_index: Some(turn_index),
+    })?)
+}
+
+fn require_session_id(p: &Value) -> anyhow::Result<String> {
+    json_str(p, "sessionId", "session_id")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("SESSION_NOT_FOUND:"))
+}
+
+fn load_timeline_session(db: &Connection, session_id: &str) -> anyhow::Result<SessionListItem> {
+    let select_cols = SESSION_AGG_SELECT.replace("{latest}", LATEST_REQUEST_INPUT_SUBQUERY);
+    let session_sql = format!(
+        "SELECT
+      {select_cols}
+     FROM sessions s
+     JOIN sources src ON src.id = s.source_id
+     WHERE s.id = ?"
+    );
+    let mut stmt = db.prepare(&session_sql)?;
+    let mut rows = stmt.query_map([session_id], map_session_row)?;
+    match rows.next() {
+        Some(row) => Ok(row?),
+        None => bail!("SESSION_NOT_FOUND:{session_id}"),
+    }
+}
+
+fn load_timeline_child_sessions(
+    db: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Vec<SessionListItem>> {
+    let child_cols = CHILD_SESSION_AGG_SELECT.replace("{latest}", LATEST_REQUEST_INPUT_SUBQUERY);
+    let child_sql = format!(
+        "SELECT
+      {child_cols}
+     FROM sessions s
+     JOIN sources src ON src.id = s.source_id
+     WHERE s.parent_id = ?"
+    );
+    let mut stmt = db.prepare(&child_sql)?;
+    let rows = stmt.query_map([session_id], map_session_row)?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row?);
+    }
+    Ok(items)
+}
+
+fn clamp_timeline_page_size(page_size: Option<i64>) -> i64 {
+    page_size
+        .unwrap_or(DEFAULT_TIMELINE_PAGE_SIZE)
+        .clamp(1, MAX_TIMELINE_PAGE_SIZE)
+}
+
+fn timeline_total_pages(total_events: i64, page_size: i64) -> i64 {
+    if total_events <= 0 {
+        1
+    } else {
+        (total_events + page_size - 1) / page_size
+    }
+}
+
+fn count_session_events(db: &Connection, session_id: &str) -> anyhow::Result<i64> {
+    let count = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id = ?",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+#[derive(Clone)]
+struct TimelineTurnRow {
+    id: String,
+    external_id: Option<String>,
+    sequence: i64,
+    status: String,
+    basis: String,
+    start_utc: Option<String>,
+    end_utc: Option<String>,
+}
+
+fn load_timeline_turns(db: &Connection, session_id: &str) -> anyhow::Result<Vec<TimelineTurnRow>> {
+    let mut stmt = db.prepare(
+        "SELECT id, external_id, sequence, status, basis, start_utc, end_utc
+         FROM turns WHERE session_id = ? ORDER BY sequence ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok(TimelineTurnRow {
+            id: row.get(0)?,
+            external_id: row.get(1)?,
+            sequence: row.get(2)?,
+            status: row.get(3)?,
+            basis: row.get(4)?,
+            start_utc: row.get(5)?,
+            end_utc: row.get(6)?,
+        })
+    })?;
+    let mut turns = Vec::new();
+    for row in rows {
+        turns.push(row?);
+    }
+    Ok(turns)
+}
+
+fn build_turn_index(
+    turns: &[TimelineTurnRow],
+    turn_event_counts: &HashMap<String, i64>,
+    total_events: i64,
+) -> (Vec<TimelineTurnIndexItem>, i64, i64, Option<i64>) {
+    let mut turn_index = Vec::with_capacity(turns.len());
+    let mut next_index: i64 = 0;
+    let mut turn_event_count: i64 = 0;
+    for turn in turns {
+        let event_count = *turn_event_counts.get(&turn.id).unwrap_or(&0);
+        let first_global_index = if event_count > 0 {
+            Some(next_index)
+        } else {
+            None
+        };
+        if event_count > 0 {
+            next_index += event_count;
+            turn_event_count += event_count;
+        }
+        turn_index.push(TimelineTurnIndexItem {
+            turn_id: turn.id.clone(),
+            external_id: turn.external_id.clone(),
+            sequence: turn.sequence,
+            status: turn.status.clone(),
+            basis: turn.basis.clone(),
+            started_at_utc: turn.start_utc.clone(),
+            ended_at_utc: turn.end_utc.clone(),
+            event_count,
+            first_global_index,
+        });
+    }
+    let unassigned_event_count = (total_events - turn_event_count).max(0);
+    let unassigned_start_index = if unassigned_event_count > 0 {
+        Some(next_index)
+    } else {
+        None
+    };
+    (
+        turn_index,
+        turn_event_count,
+        unassigned_event_count,
+        unassigned_start_index,
+    )
+}
+
+struct TimelineCacheLookup {
+    path: String,
+    identity: String,
+}
+
+struct TimelinePageCache {
+    db_path: String,
+    db_identity: String,
+    session_id: String,
+    data_version: i64,
+    observer: Option<Connection>,
+    session: SessionListItem,
+    child_sessions: Vec<SessionListItem>,
+    turns: Vec<TimelineTurnRow>,
+    turn_event_counts: HashMap<String, i64>,
+    page_unassigned_event_count: i64,
+    total_events: i64,
+    comparable_request_count: i64,
+    turn_ordered_ids: HashMap<String, Vec<String>>,
+    unassigned_ordered_ids: Vec<String>,
+}
+
+static TIMELINE_PAGE_CACHE: OnceLock<Mutex<Vec<TimelinePageCache>>> = OnceLock::new();
+
+fn lock_timeline_page_cache() -> std::sync::MutexGuard<'static, Vec<TimelinePageCache>> {
+    TIMELINE_PAGE_CACHE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_memory_database_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(":memory:")
+        || trimmed.contains("mode=memory")
+}
+
+fn normalize_database_path(path: &str) -> String {
+    let path_buf = PathBuf::from(path);
+    std::fs::canonicalize(&path_buf)
+        .unwrap_or(path_buf)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn timeline_physical_file_identity(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let file = File::open(path).ok()?;
+        let mut info = ByHandleFileInformation {
+            file_attributes: 0,
+            creation_time: FileTime { low: 0, high: 0 },
+            last_access_time: FileTime { low: 0, high: 0 },
+            last_write_time: FileTime { low: 0, high: 0 },
+            volume_serial_number: 0,
+            file_size_high: 0,
+            file_size_low: 0,
+            number_of_links: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        };
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as *mut std::ffi::c_void, &mut info)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let ino = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        return Some(format!("{}:{}", info.volume_serial_number, ino));
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+}
+
+fn timeline_cache_lookup(db: &Connection) -> Option<TimelineCacheLookup> {
+    if !db.is_autocommit() {
+        return None;
+    }
+    let raw_path = db.path()?;
+    if is_memory_database_path(raw_path) {
+        return None;
+    }
+    let path = normalize_database_path(raw_path);
+    let identity = timeline_physical_file_identity(Path::new(&path))?;
+    Some(TimelineCacheLookup { path, identity })
+}
+
+fn open_timeline_observer_connection(path: &str) -> Option<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000)).ok()?;
+    conn.execute_batch("PRAGMA query_only = ON;").ok()?;
+    Some(conn)
+}
+
+fn read_timeline_observer_data_version(conn: &Connection) -> Option<i64> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0)).ok()
+}
+
+fn timeline_cache_identity_matches(cache: &TimelinePageCache, lookup: &TimelineCacheLookup) -> bool {
+    cache.db_path == lookup.path && cache.db_identity == lookup.identity
+}
+
+fn reuse_timeline_page_cache(
+    caches: &mut Vec<TimelinePageCache>,
+    lookup: &TimelineCacheLookup,
+    session_id: &str,
+) -> bool {
+    caches.retain(|cache| cache.db_path != lookup.path || cache.db_identity == lookup.identity);
+    let Some(index) = caches.iter().position(|cache| {
+        timeline_cache_identity_matches(cache, lookup) && cache.session_id == session_id
+    }) else {
+        return false;
+    };
+    let current_identity = timeline_physical_file_identity(Path::new(&lookup.path));
+    if current_identity.as_deref() != Some(lookup.identity.as_str()) {
+        caches.retain(|cache| cache.db_identity != lookup.identity);
+        return false;
+    }
+    let Some(observer) = caches[index].observer.as_ref() else {
+        caches.retain(|cache| !timeline_cache_identity_matches(cache, lookup));
+        return false;
+    };
+    let Some(current_version) = read_timeline_observer_data_version(observer) else {
+        caches.retain(|cache| !timeline_cache_identity_matches(cache, lookup));
+        return false;
+    };
+    if caches[index].data_version != current_version {
+        caches.retain(|cache| !timeline_cache_identity_matches(cache, lookup));
+        return false;
+    }
+    let entry = caches.remove(index);
+    caches.push(entry);
+    true
+}
+
+fn open_timeline_observer_snapshot(lookup: &TimelineCacheLookup) -> Option<(Connection, i64)> {
+    let current_identity = timeline_physical_file_identity(Path::new(&lookup.path))?;
+    if current_identity != lookup.identity {
+        return None;
+    }
+    let observer = open_timeline_observer_connection(&lookup.path)?;
+    let version = read_timeline_observer_data_version(&observer)?;
+    Some((observer, version))
+}
+
+fn finish_timeline_observer_snapshot(
+    lookup: &TimelineCacheLookup,
+    observer: &Connection,
+    version_before: i64,
+) -> Option<i64> {
+    let current_identity = timeline_physical_file_identity(Path::new(&lookup.path))?;
+    if current_identity != lookup.identity {
+        return None;
+    }
+    let version_after = read_timeline_observer_data_version(observer)?;
+    if version_before != version_after {
+        return None;
+    }
+    Some(version_after)
+}
+
+fn store_timeline_page_cache(
+    caches: &mut Vec<TimelinePageCache>,
+    lookup: TimelineCacheLookup,
+    mut cache: TimelinePageCache,
+    observer: Connection,
+    data_version: i64,
+) {
+    cache.db_path = lookup.path.clone();
+    cache.db_identity = lookup.identity.clone();
+    cache.data_version = data_version;
+    cache.observer = Some(observer);
+    caches.retain(|entry| {
+        entry.db_path != lookup.path
+            || entry.db_identity != lookup.identity
+            || entry.session_id != cache.session_id
+    });
+    caches.retain(|entry| entry.db_path != lookup.path || entry.db_identity == lookup.identity);
+    caches.push(cache);
+    while caches.len() > TIMELINE_PAGE_CACHE_MAX_SESSIONS {
+        caches.remove(0);
+    }
+}
+
+fn load_session_thin_timeline_events(
+    db: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let sql = format!(
+        "SELECT e.id, e.turn_id
+         FROM events e
+         JOIN files f ON f.id = e.file_id
+         WHERE e.session_id = ?
+         ORDER BY {TIMELINE_WITHIN_TURN_ORDER_SQL}"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(row?);
+    }
+    Ok(events)
+}
+
+fn bucket_timeline_events(
+    turns: &[TimelineTurnRow],
+    events: Vec<(String, Option<String>)>,
+) -> (
+    HashMap<String, Vec<String>>,
+    Vec<String>,
+    HashMap<String, i64>,
+    i64,
+    i64,
+) {
+    let known_turn_ids: HashSet<&str> = turns.iter().map(|turn| turn.id.as_str()).collect();
+    let mut turn_ordered_ids: HashMap<String, Vec<String>> = HashMap::new();
+    let mut unassigned_ordered_ids = Vec::new();
+    for (event_id, turn_id) in events {
+        if let Some(assigned_turn_id) = turn_id.as_deref() {
+            if known_turn_ids.contains(assigned_turn_id) {
+                turn_ordered_ids
+                    .entry(assigned_turn_id.to_string())
+                    .or_default()
+                    .push(event_id);
+                continue;
+            }
+        }
+        unassigned_ordered_ids.push(event_id);
+    }
+    let mut turn_event_counts = HashMap::new();
+    let mut assigned_event_count: i64 = 0;
+    for turn in turns {
+        let event_count = turn_ordered_ids
+            .get(&turn.id)
+            .map(|ids| ids.len() as i64)
+            .unwrap_or(0);
+        if event_count > 0 {
+            turn_event_counts.insert(turn.id.clone(), event_count);
+            assigned_event_count += event_count;
+        }
+    }
+    let unassigned_event_count = unassigned_ordered_ids.len() as i64;
+    let total_events = assigned_event_count + unassigned_event_count;
+    (
+        turn_ordered_ids,
+        unassigned_ordered_ids,
+        turn_event_counts,
+        unassigned_event_count,
+        total_events,
+    )
+}
+
+fn build_timeline_page_cache(
+    db: &Connection,
+    session_id: &str,
+) -> anyhow::Result<TimelinePageCache> {
+    let session = load_timeline_session(db, session_id)?;
+    let child_sessions = load_timeline_child_sessions(db, session_id)?;
+    let turns = load_timeline_turns(db, session_id)?;
+    let thin_events = load_session_thin_timeline_events(db, session_id)?;
+    let (
+        turn_ordered_ids,
+        unassigned_ordered_ids,
+        turn_event_counts,
+        page_unassigned_event_count,
+        total_events,
+    ) = bucket_timeline_events(&turns, thin_events);
+    let comparable_request_count = count_comparable_requests(db, session_id)?;
+    Ok(TimelinePageCache {
+        db_path: String::new(),
+        db_identity: String::new(),
+        session_id: session_id.to_string(),
+        data_version: 0,
+        observer: None,
+        session,
+        child_sessions,
+        turns,
+        turn_event_counts,
+        page_unassigned_event_count,
+        total_events,
+        comparable_request_count,
+        turn_ordered_ids,
+        unassigned_ordered_ids,
+    })
+}
+
+fn append_page_ids_from_bucket(
+    page_ids: &mut Vec<String>,
+    bucket_ids: &[String],
+    bucket_start: i64,
+    start_index: i64,
+    end_index: i64,
+) {
+    let bucket_end = bucket_start + bucket_ids.len() as i64;
+    if bucket_end <= start_index || bucket_start >= end_index {
+        return;
+    }
+    let local_start = (start_index - bucket_start).max(0) as usize;
+    let local_end = (end_index - bucket_start).min(bucket_ids.len() as i64) as usize;
+    if local_start < local_end && local_end <= bucket_ids.len() {
+        page_ids.extend(bucket_ids[local_start..local_end].iter().cloned());
+    }
+}
+
+fn collect_timeline_page_event_ids(
+    cache: &TimelinePageCache,
+    start_index: i64,
+    page_size: i64,
+) -> Vec<String> {
+    let end_index = start_index + page_size;
+    let mut page_ids = Vec::new();
+    let mut bucket_start: i64 = 0;
+    for turn in &cache.turns {
+        let ids = cache
+            .turn_ordered_ids
+            .get(&turn.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if ids.is_empty() {
+            continue;
+        }
+        let bucket_end = bucket_start + ids.len() as i64;
+        if bucket_end > start_index && bucket_start < end_index {
+            append_page_ids_from_bucket(&mut page_ids, ids, bucket_start, start_index, end_index);
+        }
+        bucket_start = bucket_end;
+        if bucket_start >= end_index {
+            return page_ids;
+        }
+    }
+    if cache.page_unassigned_event_count > 0 && bucket_start < end_index {
+        append_page_ids_from_bucket(
+            &mut page_ids,
+            &cache.unassigned_ordered_ids,
+            bucket_start,
+            start_index,
+            end_index,
+        );
+    }
+    page_ids
+}
+
+#[cfg(test)]
+fn load_timeline_page_display_ids(
+    db: &Connection,
+    session_id: &str,
+    start_index: i64,
+    page_size: i64,
+) -> anyhow::Result<Vec<String>> {
+    with_timeline_page_cache(db, session_id, |cache| {
+        Ok(collect_timeline_page_event_ids(cache, start_index, page_size))
+    })
+}
+
+fn load_events_by_ordered_ids(
+    db: &Connection,
+    event_ids: &[String],
+) -> anyhow::Result<Vec<EventRow>> {
+    if event_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<String, EventRow> = HashMap::with_capacity(event_ids.len());
+    for chunk in event_ids.chunks(TIMELINE_EVENT_ID_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT e.id, e.session_id, e.turn_id, e.request_id, e.file_id, f.file_alias, f.generation,
+                    e.offset, e.byte_length, e.ordinal, e.kind, e.role, e.model, e.status, e.step_index,
+                    e.time_utc, e.observed_utc, e.time_basis, e.quality, e.link_level, e.adapter_version,
+                    e.summary, e.truncated, e.has_compaction, e.has_cancellation
+             FROM events e
+             JOIN files f ON f.id = e.file_id
+             WHERE e.id IN ({placeholders})"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), map_event_row)?;
+        for row in rows {
+            let event_row = row?;
+            by_id.insert(event_row.id.clone(), event_row);
+        }
+    }
+    let mut events = Vec::with_capacity(event_ids.len());
+    for event_id in event_ids {
+        if let Some(event_row) = by_id.remove(event_id) {
+            events.push(event_row);
+        }
+    }
+    Ok(events)
+}
+
+fn load_usage_for_event_ids(
+    db: &Connection,
+    event_ids: &[String],
+) -> anyhow::Result<HashMap<String, TimelineUsage>> {
+    let mut usage_by_event = HashMap::new();
+    if event_ids.is_empty() {
+        return Ok(usage_by_event);
+    }
+    for chunk in event_ids.chunks(TIMELINE_EVENT_ID_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT event_id, fact_key, scope, mode, semantics, counted,
+                    input_raw, cache_read_raw, cache_write_raw, uncached_derived,
+                    output_raw, reasoning_raw, total_input_value, context_window_capacity,
+                    quality_json, formula_note
+             FROM usage_facts
+             WHERE event_id IN ({placeholders})"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok(UsageFactRow {
+                event_id: row.get(0)?,
+                fact_key: row.get(1)?,
+                scope: row.get(2)?,
+                mode: row.get(3)?,
+                semantics: row.get(4)?,
+                counted: row.get::<_, i64>(5)? != 0,
+                input_raw: row.get(6)?,
+                cache_read_raw: row.get(7)?,
+                cache_write_raw: row.get(8)?,
+                uncached_derived: row.get(9)?,
+                output_raw: row.get(10)?,
+                reasoning_raw: row.get(11)?,
+                total_input_value: row.get(12)?,
+                context_window_capacity: row.get(13)?,
+                quality_json: row.get(14)?,
+                formula_note: row.get(15)?,
+            })
+        })?;
+        for row in rows {
+            let usage_row = row?;
+            usage_by_event.insert(usage_row.event_id.clone(), map_usage(&usage_row));
+        }
+    }
+    Ok(usage_by_event)
+}
+
+fn load_tool_calls_for_event_ids(
+    db: &Connection,
+    session_id: &str,
+    event_ids: &[String],
+) -> anyhow::Result<HashMap<String, Vec<TimelineToolCall>>> {
+    let mut tools_by_event: HashMap<String, Vec<TimelineToolCall>> = HashMap::new();
+    if event_ids.is_empty() {
+        return Ok(tools_by_event);
+    }
+    let page_ids: HashMap<&str, ()> = event_ids.iter().map(|id| (id.as_str(), ())).collect();
+    for chunk in event_ids.chunks(TIMELINE_EVENT_ID_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, call_key, begin_event_id, end_event_id, tool, server, is_mcp, status, link_level, duration_ms, result_length, truncated
+             FROM tool_calls
+             WHERE session_id = ?
+               AND (
+                 begin_event_id IN ({placeholders})
+                 OR (begin_event_id IS NULL AND end_event_id IN ({placeholders}))
+               )"
+        );
+        let mut params: Vec<SqlValue> = Vec::with_capacity(chunk.len() * 2 + 1);
+        params.push(SqlValue::Text(session_id.to_string()));
+        for id in chunk {
+            params.push(SqlValue::Text(id.clone()));
+        }
+        for id in chunk {
+            params.push(SqlValue::Text(id.clone()));
+        }
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            Ok(TimelineToolCall {
+                id: row.get(0)?,
+                call_key: row.get(1)?,
+                begin_event_id: row.get(2)?,
+                end_event_id: row.get(3)?,
+                tool: row.get(4)?,
+                server: row.get(5)?,
+                is_mcp: row.get::<_, i64>(6)? != 0,
+                status: row.get(7)?,
+                link_level: row.get(8)?,
+                duration_ms: row.get(9)?,
+                result_length: row.get(10)?,
+                truncated: row.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        for row in rows {
+            let mapped = row?;
+            let attach_id = mapped
+                .begin_event_id
+                .clone()
+                .or_else(|| mapped.end_event_id.clone());
+            if let Some(evt_id) = attach_id {
+                if page_ids.contains_key(evt_id.as_str()) {
+                    tools_by_event.entry(evt_id).or_default().push(mapped);
+                }
+            }
+        }
+    }
+    Ok(tools_by_event)
+}
+
+fn map_timeline_event_item(
+    er: EventRow,
+    usage: Option<TimelineUsage>,
+    tool_calls: Vec<TimelineToolCall>,
+) -> TimelineEventItem {
+    TimelineEventItem {
+        id: er.id,
+        session_id: er.session_id,
+        turn_id: er.turn_id,
+        request_id: er.request_id,
+        kind: er.kind,
+        role: er.role,
+        model: er.model,
+        status: er.status,
+        step_index: er.step_index,
+        occurred_at_utc: er.time_utc,
+        observed_at_utc: er.observed_utc,
+        time_basis: er.time_basis,
+        quality: er.quality,
+        link_level: er.link_level,
+        locator: EventLocator {
+            file_id: er.file_id,
+            file_alias: Some(er.file_alias),
+            generation: er.generation,
+            offset: er.offset,
+            byte_length: er.byte_length,
+            ordinal: er.ordinal,
+        },
+        adapter_version: er.adapter_version,
+        summary: er.summary,
+        truncated: er.truncated,
+        has_compaction: er.has_compaction,
+        has_cancellation: er.has_cancellation,
+        usage,
+        tool_calls,
+    }
+}
+
+fn load_session_usage_map(
+    db: &Connection,
+    session_id: &str,
+) -> anyhow::Result<HashMap<String, UsageFactRow>> {
+    let mut stmt = db.prepare(
+        "SELECT event_id, fact_key, scope, mode, semantics, counted,
+                input_raw, cache_read_raw, cache_write_raw, uncached_derived,
+                output_raw, reasoning_raw, total_input_value, context_window_capacity,
+                quality_json, formula_note
+         FROM usage_facts
+         WHERE session_id = ?",
+    )?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok(UsageFactRow {
+            event_id: row.get(0)?,
+            fact_key: row.get(1)?,
+            scope: row.get(2)?,
+            mode: row.get(3)?,
+            semantics: row.get(4)?,
+            counted: row.get::<_, i64>(5)? != 0,
+            input_raw: row.get(6)?,
+            cache_read_raw: row.get(7)?,
+            cache_write_raw: row.get(8)?,
+            uncached_derived: row.get(9)?,
+            output_raw: row.get(10)?,
+            reasoning_raw: row.get(11)?,
+            total_input_value: row.get(12)?,
+            context_window_capacity: row.get(13)?,
+            quality_json: row.get(14)?,
+            formula_note: row.get(15)?,
+        })
+    })?;
+    let mut usage_by_event = HashMap::new();
+    for row in rows {
+        let usage_row = row?;
+        usage_by_event.insert(usage_row.event_id.clone(), usage_row);
+    }
+    Ok(usage_by_event)
+}
+
+fn is_comparable_usage(usage: &UsageFactRow) -> bool {
+    usage.counted && (usage.scope == "request" || usage.scope == "step")
+}
+
+fn count_comparable_requests(db: &Connection, session_id: &str) -> anyhow::Result<i64> {
+    let mut stmt = db.prepare(
+        "SELECT event_id, scope, counted
+         FROM usage_facts
+         WHERE session_id = ?",
+    )?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)? != 0,
+        ))
+    })?;
+    let mut usage_by_event: HashMap<String, (String, bool)> = HashMap::new();
+    for row in rows {
+        let (event_id, scope, counted) = row?;
+        usage_by_event.insert(event_id, (scope, counted));
+    }
+    let mut count = 0;
+    for (scope, counted) in usage_by_event.values() {
+        if *counted && (scope == "request" || scope == "step") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn load_comparable_requests(
+    db: &Connection,
+    session_id: &str,
+    session_model: Option<&str>,
+) -> anyhow::Result<Vec<ComparableRequest>> {
+    let usage_by_event = load_session_usage_map(db, session_id)?;
+    let sql = format!(
+        "SELECT e.id, e.request_id, e.model, e.time_utc
+         FROM events e
+         JOIN files f ON f.id = e.file_id
+         WHERE e.session_id = ?
+         ORDER BY {TIMELINE_GLOBAL_ORDER_SQL}"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut comparable_requests = Vec::new();
+    let mut req_seq: i64 = 0;
+    for row in rows {
+        let (event_id, request_id, model, time_utc) = row?;
+        let Some(usage_row) = usage_by_event.get(&event_id) else {
+            continue;
+        };
+        if !is_comparable_usage(usage_row) {
+            continue;
+        }
+        req_seq += 1;
+        comparable_requests.push(build_comparable_request(
+            event_id,
+            request_id,
+            model,
+            time_utc,
+            session_model,
+            usage_row,
+            req_seq,
+        ));
+    }
+    Ok(comparable_requests)
+}
+
+fn build_comparable_request(
+    event_id: String,
+    request_id: Option<String>,
+    event_model: Option<String>,
+    occurred_at_utc: Option<String>,
+    session_model: Option<&str>,
+    usage_row: &UsageFactRow,
+    req_seq: i64,
+) -> ComparableRequest {
+    let usage = map_usage(usage_row);
+    let model = event_model
+        .clone()
+        .or_else(|| session_model.map(|value| value.to_string()));
+    let input_label = match usage.metrics.input.value {
+        Some(v) => format!(" (输入 {v})"),
+        None => String::new(),
+    };
+    let model_label = event_model
+        .or_else(|| session_model.map(|value| value.to_string()))
+        .unwrap_or_else(|| "未知模型".to_string());
+    ComparableRequest {
+        event_id,
+        request_id: request_id.unwrap_or_else(|| format!("#{req_seq}")),
+        label: format!("#{req_seq} · {model_label}{input_label}"),
+        model,
+        occurred_at_utc,
+        input_value: usage
+            .metrics
+            .total_input
+            .value
+            .or(usage.metrics.input.value),
+        output_value: usage.metrics.output.value,
+        semantics: usage.semantics,
+        sequence: req_seq,
+    }
+}
+
+fn locate_timeline_event_index_cached(cache: &TimelinePageCache, event_id: &str) -> Option<i64> {
+    let mut bucket_start: i64 = 0;
+    for turn in &cache.turns {
+        let ids = cache
+            .turn_ordered_ids
+            .get(&turn.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(offset) = ids.iter().position(|id| id == event_id) {
+            return Some(bucket_start + offset as i64);
+        }
+        bucket_start += ids.len() as i64;
+    }
+    cache
+        .unassigned_ordered_ids
+        .iter()
+        .position(|id| id == event_id)
+        .map(|offset| bucket_start + offset as i64)
 }
 
 fn compare_context(db: &mut Connection, p: &Value) -> anyhow::Result<Value> {
@@ -1109,7 +2227,7 @@ struct PaginatedSessions {
     total_count: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionListItem {
     id: String,
@@ -1147,6 +2265,44 @@ struct SessionTimelineResponse {
     turns: Vec<TimelineTurnGroup>,
     unassigned_events: Vec<TimelineEventItem>,
     comparable_requests: Vec<ComparableRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparable_request_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pagination: Option<TimelinePagination>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_index: Option<Vec<TimelineTurnIndexItem>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelinePagination {
+    page: i64,
+    page_size: i64,
+    total_events: i64,
+    total_pages: i64,
+    start_index: i64,
+    end_index: i64,
+    turn_event_count: i64,
+    unassigned_event_count: i64,
+    unassigned_start_index: Option<i64>,
+    selected_event_global_index: Option<i64>,
+    selected_event_page: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineTurnIndexItem {
+    turn_id: String,
+    external_id: Option<String>,
+    sequence: i64,
+    status: String,
+    basis: String,
+    started_at_utc: Option<String>,
+    ended_at_utc: Option<String>,
+    event_count: i64,
+    first_global_index: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1395,4 +2551,698 @@ struct ContextItemRow {
     token_estimate: Option<i64>,
     tokenizer_id: String,
     truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+    use serde_json::json;
+    use std::path::Path;
+    use std::time::Instant;
+
+    const TEST_SOURCE_ID: &str = "src-timeline";
+    const TEST_FILE_ID: &str = "file-timeline";
+    const TEST_SESSION_ID: &str = "ses-timeline";
+
+    fn open_memory() -> Connection {
+        crate::db::open(Path::new(":memory:")).expect("open memory db")
+    }
+
+    fn seed_base(db: &Connection) {
+        db.execute(
+            "INSERT INTO sources(id, agent, root_alias, adapter_version, capabilities_json, state, created_utc)
+             VALUES(?1, 'codex', 'codex-alias', 'test', '{}', 'active', '2026-01-01T00:00:00Z')",
+            params![TEST_SOURCE_ID],
+        )
+        .expect("insert source");
+        db.execute(
+            "INSERT INTO files(id, source_id, physical_id, relative_path, file_alias, generation, active)
+             VALUES(?1, ?2, 'phys-timeline', 'synthetic.jsonl', 'alias.jsonl', 1, 1)",
+            params![TEST_FILE_ID, TEST_SOURCE_ID],
+        )
+        .expect("insert file");
+        db.execute(
+            "INSERT INTO sessions(id, source_id, external_id, project_key, model, status, start_utc, end_utc, time_basis)
+             VALUES(?1, ?2, 'ext-timeline', 'proj', 'gpt-test', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z', 'source')",
+            params![TEST_SESSION_ID, TEST_SOURCE_ID],
+        )
+        .expect("insert session");
+    }
+
+    fn insert_turn(db: &Connection, turn_id: &str, sequence: i64) {
+        db.execute(
+            "INSERT INTO turns(id, session_id, source_id, sequence, status, basis, start_utc, end_utc)
+             VALUES(?1, ?2, ?3, ?4, 'completed', 'source', '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z')",
+            params![turn_id, TEST_SESSION_ID, TEST_SOURCE_ID, sequence],
+        )
+        .expect("insert turn");
+    }
+
+    fn insert_event(
+        db: &Connection,
+        event_id: &str,
+        turn_id: Option<&str>,
+        offset: i64,
+        time_utc: Option<&str>,
+        kind: &str,
+    ) {
+        db.execute(
+            "INSERT INTO events(
+                id, source_id, session_id, turn_id, request_id, file_id, offset, byte_length, ordinal,
+                kind, model, time_utc, observed_utc, time_basis, adapter_version, summary
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 10, 0, ?8, 'gpt-test', ?9, '2026-01-01T00:00:00Z', 'source', 'test', ?10)",
+            params![
+                event_id,
+                TEST_SOURCE_ID,
+                TEST_SESSION_ID,
+                turn_id,
+                format!("req-{event_id}"),
+                TEST_FILE_ID,
+                offset,
+                kind,
+                time_utc,
+                format!("summary-{event_id}")
+            ],
+        )
+        .expect("insert event");
+    }
+
+    fn insert_usage(db: &Connection, event_id: &str, input: i64, output: i64) {
+        db.execute(
+            "INSERT INTO usage_facts(
+                id, source_id, session_id, event_id, fact_key, scope, mode, semantics, model,
+                input_raw, output_raw, total_input_value, quality_json, counted, time_utc
+             ) VALUES(?1, ?2, ?3, ?4, ?5, 'request', 'delta', 'includes_cache', 'gpt-test',
+                      ?6, ?7, ?6, '{}', 1, '2026-01-01T00:00:00Z')",
+            params![
+                format!("usage-{event_id}"),
+                TEST_SOURCE_ID,
+                TEST_SESSION_ID,
+                event_id,
+                format!("fact-{event_id}"),
+                input,
+                output
+            ],
+        )
+        .expect("insert usage");
+    }
+
+    fn insert_tool(db: &Connection, tool_id: &str, begin_event_id: &str, end_event_id: Option<&str>) {
+        db.execute(
+            "INSERT INTO tool_calls(
+                id, source_id, session_id, begin_event_id, end_event_id, tool, status, link_level
+             ) VALUES(?1, ?2, ?3, ?4, ?5, 'read_file', 'success', 'exact')",
+            params![tool_id, TEST_SOURCE_ID, TEST_SESSION_ID, begin_event_id, end_event_id],
+        )
+        .expect("insert tool");
+    }
+
+    fn seed_paged_session(db: &Connection) {
+        seed_base(db);
+        insert_turn(db, "turn-1", 1);
+        insert_turn(db, "turn-2", 2);
+        insert_turn(db, "turn-empty", 3);
+        insert_event(db, "e-t1-a", Some("turn-1"), 10, Some("2026-01-01T00:00:02Z"), "user_message");
+        insert_event(db, "e-t1-b", Some("turn-1"), 20, Some("2026-01-01T00:00:04Z"), "assistant_message");
+        insert_event(db, "e-t1-c", Some("turn-1"), 30, Some("2026-01-01T00:00:06Z"), "assistant_message");
+        insert_event(db, "e-t1-d", Some("turn-1"), 40, Some("2026-01-01T00:00:08Z"), "tool_call");
+        insert_event(db, "e-t2-a", Some("turn-2"), 50, Some("2026-01-01T00:00:01Z"), "user_message");
+        insert_event(db, "e-t2-b", Some("turn-2"), 60, Some("2026-01-01T00:00:03Z"), "assistant_message");
+        insert_event(db, "e-t2-c", Some("turn-2"), 70, Some("2026-01-01T00:00:05Z"), "tool_result");
+        insert_event(db, "e-u-a", None, 80, Some("2026-01-01T00:00:07Z"), "session_meta");
+        insert_event(db, "e-u-b", None, 90, None, "other");
+        insert_usage(db, "e-t1-b", 100, 10);
+        insert_usage(db, "e-t2-b", 140, 12);
+        insert_usage(db, "e-t1-c", 180, 8);
+        insert_tool(db, "tool-1", "e-t1-d", Some("e-t2-c"));
+        insert_tool(db, "tool-orphan", "e-u-a", None);
+    }
+
+    fn timeline(db: &mut Connection, payload: Value) -> Value {
+        handle(db, "get_session_timeline", &payload).expect("get_session_timeline")
+    }
+
+    fn json_array<'a>(value: &'a Value, key: &str) -> &'a Vec<Value> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("missing array {key}"))
+    }
+
+    fn flatten_display_ids(timeline: &Value) -> Vec<String> {
+        let mut ids = Vec::new();
+        for turn in json_array(timeline, "turns") {
+            for event in json_array(turn, "events") {
+                ids.push(
+                    event
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .expect("event id")
+                        .to_string(),
+                );
+            }
+        }
+        for event in json_array(timeline, "unassignedEvents") {
+            ids.push(
+                event
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .expect("unassigned id")
+                    .to_string(),
+            );
+        }
+        ids
+    }
+
+    fn collect_paged_ids(db: &mut Connection, page_size: i64) -> (Vec<String>, i64, i64) {
+        let first = timeline(
+            db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 1, "pageSize": page_size }),
+        );
+        let total_pages = first
+            .get("pagination")
+            .and_then(|page| page.get("totalPages"))
+            .and_then(Value::as_i64)
+            .expect("totalPages");
+        let total_events = first
+            .get("pagination")
+            .and_then(|page| page.get("totalEvents"))
+            .and_then(Value::as_i64)
+            .expect("totalEvents");
+        let mut ids = flatten_display_ids(&first);
+        for page in 2..=total_pages {
+            let next = timeline(
+                db,
+                json!({ "sessionId": TEST_SESSION_ID, "page": page, "pageSize": page_size }),
+            );
+            ids.extend(flatten_display_ids(&next));
+        }
+        (ids, total_pages, total_events)
+    }
+
+    #[test]
+    fn full_timeline_without_params_returns_all_events() {
+        let mut db = open_memory();
+        seed_paged_session(&db);
+        let full = timeline(&mut db, json!({ "sessionId": TEST_SESSION_ID }));
+        assert!(full.get("pagination").is_none());
+        assert!(full.get("eventCount").is_none());
+        let ids = flatten_display_ids(&full);
+        assert_eq!(
+            ids,
+            vec![
+                "e-t1-a", "e-t1-b", "e-t1-c", "e-t1-d", "e-t2-a", "e-t2-b", "e-t2-c", "e-u-a", "e-u-b"
+            ]
+        );
+        assert_eq!(json_array(&full, "comparableRequests").len(), 3);
+        let turn1_tools = json_array(&json_array(&full, "turns")[0], "events")[3]
+            .get("toolCalls")
+            .and_then(Value::as_array)
+            .expect("toolCalls");
+        assert_eq!(turn1_tools.len(), 1);
+    }
+
+    #[test]
+    fn paged_timeline_matches_full_ids_without_gaps_or_duplicates() {
+        let mut db = open_memory();
+        seed_paged_session(&db);
+        let full_ids = flatten_display_ids(&timeline(&mut db, json!({ "sessionId": TEST_SESSION_ID })));
+        let (paged_ids, total_pages, total_events) = collect_paged_ids(&mut db, 3);
+        assert_eq!(total_events, 9);
+        assert_eq!(total_pages, 3);
+        assert_eq!(paged_ids, full_ids);
+        let mut unique = paged_ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), paged_ids.len());
+    }
+
+    #[test]
+    fn paged_timeline_loads_page_tools_and_locates_event() {
+        let mut db = open_memory();
+        seed_paged_session(&db);
+        let page1 = timeline(
+            &mut db,
+            json!({
+                "sessionId": TEST_SESSION_ID,
+                "page": 1,
+                "pageSize": 3,
+                "locateEventId": "e-u-b"
+            }),
+        );
+        assert_eq!(flatten_display_ids(&page1), vec!["e-t1-a", "e-t1-b", "e-t1-c"]);
+        assert_eq!(
+            page1
+                .get("pagination")
+                .and_then(|page| page.get("selectedEventPage"))
+                .and_then(Value::as_i64),
+            Some(3)
+        );
+        assert_eq!(
+            page1
+                .get("comparableRequestCount")
+                .and_then(Value::as_i64),
+            Some(3)
+        );
+        assert!(json_array(&page1, "comparableRequests").is_empty());
+        let page2 = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 2, "pageSize": 3 }),
+        );
+        let page2_ids = flatten_display_ids(&page2);
+        assert_eq!(page2_ids, vec!["e-t1-d", "e-t2-a", "e-t2-b"]);
+        let turn_with_tool = json_array(&page2, "turns")
+            .iter()
+            .find(|turn| turn.get("turnId").and_then(Value::as_str) == Some("turn-1"))
+            .expect("turn-1 on page 2");
+        let tool_event = json_array(turn_with_tool, "events")
+            .iter()
+            .find(|event| event.get("id").and_then(Value::as_str) == Some("e-t1-d"))
+            .expect("tool event");
+        assert_eq!(
+            tool_event
+                .get("toolCalls")
+                .and_then(Value::as_array)
+                .map(|items| items.len()),
+            Some(1)
+        );
+        let page3 = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 3, "pageSize": 3 }),
+        );
+        assert_eq!(flatten_display_ids(&page3), vec!["e-t2-c", "e-u-a", "e-u-b"]);
+        let turn_index = json_array(&page1, "turnIndex");
+        assert_eq!(turn_index.len(), 3);
+        assert_eq!(
+            turn_index[2].get("eventCount").and_then(Value::as_i64),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn comparable_requests_only_keeps_all_requests_without_events() {
+        let mut db = open_memory();
+        seed_paged_session(&db);
+        let full = timeline(&mut db, json!({ "sessionId": TEST_SESSION_ID }));
+        let comparable_only = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "comparableRequestsOnly": true }),
+        );
+        assert_eq!(flatten_display_ids(&comparable_only).len(), 0);
+        assert_eq!(
+            json_array(&comparable_only, "comparableRequests"),
+            json_array(&full, "comparableRequests")
+        );
+        assert_eq!(
+            comparable_only.get("eventCount").and_then(Value::as_i64),
+            Some(9)
+        );
+        assert_eq!(
+            comparable_only
+                .get("comparableRequestCount")
+                .and_then(Value::as_i64),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn paged_timeline_clamps_page_and_page_size() {
+        let mut db = open_memory();
+        seed_paged_session(&db);
+        let clamped = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 99, "pageSize": 3 }),
+        );
+        assert_eq!(
+            clamped
+                .get("pagination")
+                .and_then(|page| page.get("page"))
+                .and_then(Value::as_i64),
+            Some(3)
+        );
+        assert_eq!(flatten_display_ids(&clamped), vec!["e-t2-c", "e-u-a", "e-u-b"]);
+    }
+
+    fn flatten_ids_from_pages(pages: &[Value]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for page in pages {
+            ids.extend(flatten_display_ids(page));
+        }
+        ids
+    }
+
+    fn load_global_display_ids(db: &Connection, session_id: &str) -> Vec<String> {
+        let sql = format!(
+            "SELECT e.id
+             FROM events e
+             JOIN files f ON f.id = e.file_id
+             LEFT JOIN turns t ON t.id = e.turn_id AND t.session_id = e.session_id
+             WHERE e.session_id = ?
+             ORDER BY {TIMELINE_DISPLAY_ORDER_SQL}"
+        );
+        let mut stmt = db.prepare(&sql).expect("prepare global display ids");
+        let rows = stmt
+            .query_map([session_id], |row| row.get::<_, String>(0))
+            .expect("query global display ids");
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.expect("display id"));
+        }
+        ids
+    }
+
+    fn assert_id_order_slice(actual: &[String], expected: &[String], start_index: usize) {
+        if actual.len() != expected.len() {
+            panic!(
+                "id page length mismatch at index {start_index}: actual={} expected={}",
+                actual.len(),
+                expected.len()
+            );
+        }
+        for (offset, (left, right)) in actual.iter().zip(expected.iter()).enumerate() {
+            if left != right {
+                panic!("id order mismatch at index {}", start_index + offset);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn qa_timeline_longest_session_first_page_and_id_compare() {
+        let db_path = std::env::var("AL_QA_DB").expect("AL_QA_DB");
+        let path = Path::new(&db_path);
+        assert!(path.is_absolute(), "AL_QA_DB must be an absolute path");
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open readonly qa db");
+        let longest: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT session_id, COUNT(*) AS event_count
+                 FROM events
+                 GROUP BY session_id
+                 ORDER BY event_count DESC, session_id ASC
+                 LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .expect("longest session");
+        let Some((session_id, sql_event_count)) = longest else {
+            println!("qa_timeline_page first_page_ms=0 sql_event_count=0 page_event_count=0 total_pages=0 comparable_request_count=0");
+            return;
+        };
+        let first_started = Instant::now();
+        let first_page = timeline(
+            &mut conn,
+            json!({ "sessionId": session_id, "page": 1, "pageSize": 200 }),
+        );
+        let first_page_ms = first_started.elapsed().as_millis();
+        let pagination = first_page.get("pagination").expect("pagination");
+        let total_pages = pagination
+            .get("totalPages")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let page_event_count = flatten_display_ids(&first_page).len() as i64;
+        let comparable_request_count = first_page
+            .get("comparableRequestCount")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1);
+        println!(
+            "qa_timeline_page first_page_ms={} sql_event_count={} page_event_count={} total_pages={} comparable_request_count={}",
+            first_page_ms, sql_event_count, page_event_count, total_pages, comparable_request_count
+        );
+        let mut sample_pages = vec![1_i64];
+        if total_pages >= 2 {
+            sample_pages.push(2);
+        }
+        if total_pages >= 3 {
+            sample_pages.push((total_pages + 1) / 2);
+        }
+        if total_pages >= 2 {
+            sample_pages.push(total_pages);
+        }
+        sample_pages.sort();
+        sample_pages.dedup();
+        let expected_ids = load_global_display_ids(&conn, &session_id);
+        let mut sampled = Vec::new();
+        for page in &sample_pages {
+            let started = Instant::now();
+            let payload = timeline(
+                &mut conn,
+                json!({ "sessionId": session_id, "page": page, "pageSize": 200 }),
+            );
+            let page_ids = flatten_display_ids(&payload);
+            println!(
+                "qa_timeline_sample page={} elapsed_ms={} event_count={}",
+                page,
+                started.elapsed().as_millis(),
+                page_ids.len()
+            );
+            let start_index = ((*page - 1) * 200) as usize;
+            let end_index = (start_index + page_ids.len()).min(expected_ids.len());
+            if start_index <= expected_ids.len() {
+                assert_id_order_slice(&page_ids, &expected_ids[start_index..end_index], start_index);
+            }
+            sampled.push(payload);
+        }
+        let compare_started = Instant::now();
+        let compare_page_size = TIMELINE_QA_COMPARE_PAGE_SIZE;
+        let compare_total_pages = if expected_ids.is_empty() {
+            1
+        } else {
+            (expected_ids.len() as i64 + compare_page_size - 1) / compare_page_size
+        };
+        let mut compared_count = 0usize;
+        for page in 1..=compare_total_pages.max(1) {
+            let start_index = ((page - 1) * compare_page_size) as usize;
+            let page_ids = load_timeline_page_display_ids(
+                &conn,
+                &session_id,
+                start_index as i64,
+                compare_page_size,
+            )
+            .expect("compare page ids");
+            let end_index = (start_index + page_ids.len()).min(expected_ids.len());
+            if start_index < expected_ids.len() || !page_ids.is_empty() {
+                let expected_slice = if start_index < expected_ids.len() {
+                    &expected_ids[start_index..end_index]
+                } else {
+                    &[]
+                };
+                assert_id_order_slice(&page_ids, expected_slice, start_index);
+            }
+            compared_count += page_ids.len();
+        }
+        let compare_ms = compare_started.elapsed().as_millis();
+        let mismatch = if compared_count == expected_ids.len() { 0 } else { 1 };
+        if compared_count != expected_ids.len() {
+            panic!(
+                "id order length mismatch at index {compared_count}: compared={} expected={}",
+                compared_count,
+                expected_ids.len()
+            );
+        }
+        println!(
+            "qa_timeline_id_compare compare_ms={} expected_count={} compared_count={} mismatch={} sampled_page_count={} sampled_event_count={}",
+            compare_ms,
+            expected_ids.len(),
+            compared_count,
+            mismatch,
+            sampled.len(),
+            flatten_ids_from_pages(&sampled).len()
+        );
+        let comparable_started = Instant::now();
+        let comparable_only = timeline(
+            &mut conn,
+            json!({ "sessionId": session_id, "comparableRequestsOnly": true }),
+        );
+        println!(
+            "qa_timeline_comparable elapsed_ms={} comparable_count={} event_count={}",
+            comparable_started.elapsed().as_millis(),
+            json_array(&comparable_only, "comparableRequests").len(),
+            flatten_display_ids(&comparable_only).len()
+        );
+        assert_eq!(expected_ids.len() as i64, sql_event_count);
+        assert_eq!(mismatch, 0);
+        drop(sampled);
+        drop(expected_ids);
+        drop(first_page);
+    }
+
+    #[test]
+    fn paged_timeline_cache_refreshes_after_same_connection_write() {
+        let mut db = open_memory();
+        seed_paged_session(&db);
+        let first = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 1, "pageSize": 3 }),
+        );
+        assert_eq!(
+            first
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(9)
+        );
+        insert_event(
+            &db,
+            "e-u-c",
+            None,
+            100,
+            Some("2026-01-01T00:00:09Z"),
+            "other",
+        );
+        let page3 = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 3, "pageSize": 3 }),
+        );
+        assert_eq!(
+            page3
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        assert_eq!(
+            flatten_display_ids(&page3),
+            vec!["e-t2-c", "e-u-a", "e-u-c"]
+        );
+        let refreshed = timeline(
+            &mut db,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 4, "pageSize": 3 }),
+        );
+        assert_eq!(
+            refreshed
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        assert_eq!(flatten_display_ids(&refreshed), vec!["e-u-b"]);
+    }
+
+    #[test]
+    fn paged_timeline_cache_refreshes_after_cross_connection_write() {
+        let db_path = std::env::temp_dir().join(format!(
+            "agentlens-timeline-cache-{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let mut reader = crate::db::open(&db_path).expect("open reader");
+        seed_paged_session(&reader);
+        let first = timeline(
+            &mut reader,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 1, "pageSize": 3 }),
+        );
+        assert_eq!(flatten_display_ids(&first), vec!["e-t1-a", "e-t1-b", "e-t1-c"]);
+        let writer = crate::db::open(&db_path).expect("open writer");
+        insert_event(
+            &writer,
+            "e-u-c",
+            None,
+            100,
+            Some("2026-01-01T00:00:09Z"),
+            "other",
+        );
+        let page3 = timeline(
+            &mut reader,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 3, "pageSize": 3 }),
+        );
+        assert_eq!(
+            page3
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        assert_eq!(
+            flatten_display_ids(&page3),
+            vec!["e-t2-c", "e-u-a", "e-u-c"]
+        );
+        let refreshed = timeline(
+            &mut reader,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 4, "pageSize": 3 }),
+        );
+        assert_eq!(
+            refreshed
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        assert_eq!(flatten_display_ids(&refreshed), vec!["e-u-b"]);
+        drop(writer);
+        drop(reader);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn paged_timeline_cache_invalidates_after_closed_reader_write_and_new_reader() {
+        let db_path = std::env::temp_dir().join(format!(
+            "agentlens-timeline-cache-ipc-{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        {
+            let mut reader_a = crate::db::open(&db_path).expect("open reader a");
+            seed_paged_session(&reader_a);
+            let first = timeline(
+                &mut reader_a,
+                json!({ "sessionId": TEST_SESSION_ID, "page": 1, "pageSize": 3 }),
+            );
+            assert_eq!(flatten_display_ids(&first), vec!["e-t1-a", "e-t1-b", "e-t1-c"]);
+        }
+        {
+            let writer_b = crate::db::open(&db_path).expect("open writer b");
+            insert_event(
+                &writer_b,
+                "e-u-c",
+                None,
+                100,
+                Some("2026-01-01T00:00:09Z"),
+                "other",
+            );
+        }
+        let mut reader_c = crate::db::open(&db_path).expect("open reader c");
+        let page3 = timeline(
+            &mut reader_c,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 3, "pageSize": 3 }),
+        );
+        assert_eq!(
+            page3
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        assert_eq!(
+            flatten_display_ids(&page3),
+            vec!["e-t2-c", "e-u-a", "e-u-c"]
+        );
+        let refreshed = timeline(
+            &mut reader_c,
+            json!({ "sessionId": TEST_SESSION_ID, "page": 4, "pageSize": 3 }),
+        );
+        assert_eq!(
+            refreshed
+                .get("pagination")
+                .and_then(|page| page.get("totalEvents"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        assert_eq!(flatten_display_ids(&refreshed), vec!["e-u-b"]);
+        drop(reader_c);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
 }

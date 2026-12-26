@@ -1,6 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APP_VERSION } from '../shared/constants';
 import { formatBytes, getLocalTimezone } from '../shared/format';
+import {
+  currentLocalDayKey,
+  msUntilNextLocalDay,
+  rollQuickDatePresetFilter
+} from '../shared/localDay';
 import { createLatestRequestGate } from '../shared/overviewQueryGate';
 import { withQueryTimezone } from '../shared/queryFilter';
 import type {
@@ -92,6 +97,25 @@ const TrayNavIcon: React.FC = () => (
   </svg>
 );
 
+const LOCAL_DAY_WATCH_SLACK_MS = 40;
+const LOCAL_DAY_WATCH_MAX_MS = 60 * 60 * 1000;
+
+function buildOverviewFilterKey(filter: QueryFilter): string {
+  const normalized = withQueryTimezone(filter);
+  return JSON.stringify({
+    agent: normalized.agent ?? 'all',
+    sourceId: normalized.sourceId ?? 'all',
+    projectKey: normalized.projectKey ?? 'all',
+    model: normalized.model ?? 'all',
+    status: normalized.status ?? 'all',
+    startUtc: normalized.startUtc ?? null,
+    endUtc: normalized.endUtc ?? null,
+    timezone: normalized.timezone,
+    includeUndated: Boolean(normalized.includeUndated),
+    undatedOnly: Boolean(normalized.undatedOnly)
+  });
+}
+
 export const App: React.FC = () => {
   const [page, setPage] = useState<NavPage>('overview');
   const [filter, setFilter] = useState<QueryFilter>({
@@ -121,13 +145,26 @@ export const App: React.FC = () => {
   const [issueCount, setIssueCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [overviewEpoch, setOverviewEpoch] = useState(0);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [bridgeReady, setBridgeReady] = useState(() => isDesktopBridgeAvailable());
   const overviewGateRef = useRef(createLatestRequestGate());
   const filterRef = useRef(filter);
   filterRef.current = filter;
-  const overviewFilterKeyRef = useRef(JSON.stringify(withQueryTimezone(filter)));
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const previousPageRef = useRef(page);
+  const overviewFilterKey = useMemo(() => buildOverviewFilterKey(filter), [filter]);
+  const overviewFilterKeyRef = useRef(overviewFilterKey);
   const refreshTimerRef = useRef<number | null>(null);
+  const localDayWatchRef = useRef<{ dayKey: string; checkedAtUtcMs: number }>({
+    dayKey: currentLocalDayKey(filter.timezone),
+    checkedAtUtcMs: Date.now()
+  });
+
+  const bumpOverviewRefresh = useCallback(() => {
+    setOverviewEpoch((tick) => tick + 1);
+  }, []);
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) {
@@ -135,7 +172,10 @@ export const App: React.FC = () => {
     }
     refreshTimerRef.current = window.setTimeout(() => {
       refreshTimerRef.current = null;
-      setRefreshTick((t) => t + 1);
+      setRefreshTick((tick) => tick + 1);
+      if (pageRef.current === 'overview') {
+        setOverviewEpoch((tick) => tick + 1);
+      }
     }, 250);
   }, []);
 
@@ -214,14 +254,21 @@ export const App: React.FC = () => {
   }, [bridgeReady]);
 
   useEffect(() => {
-    const nextFilterKey = JSON.stringify(withQueryTimezone(filter));
-    if (overviewFilterKeyRef.current !== nextFilterKey) {
-      overviewFilterKeyRef.current = nextFilterKey;
+    if (overviewFilterKeyRef.current !== overviewFilterKey) {
+      overviewFilterKeyRef.current = overviewFilterKey;
       setOverview(null);
       setOverviewError(null);
     }
     refreshOverview();
-  }, [filter, refreshOverview, refreshTick]);
+  }, [overviewFilterKey, refreshOverview, overviewEpoch]);
+
+  useEffect(() => {
+    const previousPage = previousPageRef.current;
+    previousPageRef.current = page;
+    if (page === 'overview' && previousPage !== 'overview') {
+      bumpOverviewRefresh();
+    }
+  }, [page, bumpOverviewRefresh]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -297,6 +344,64 @@ export const App: React.FC = () => {
   const handleFilterChange = useCallback((next: QueryFilter) => {
     setFilter(withQueryTimezone(next));
   }, []);
+
+  const handleManualRefresh = useCallback(() => {
+    setRefreshTick((tick) => tick + 1);
+    bumpOverviewRefresh();
+  }, [bumpOverviewRefresh]);
+
+  useEffect(() => {
+    const timezone = filter.timezone?.trim() || getLocalTimezone();
+    let timer: number | null = null;
+    localDayWatchRef.current = {
+      dayKey: currentLocalDayKey(timezone),
+      checkedAtUtcMs: Date.now()
+    };
+    const inspectLocalDay = (): void => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      const nowUtcMs = Date.now();
+      const nextDayKey = currentLocalDayKey(timezone, nowUtcMs);
+      const previous = localDayWatchRef.current;
+      if (nextDayKey && previous.dayKey && nextDayKey !== previous.dayKey) {
+        const rolled = rollQuickDatePresetFilter(filterRef.current, previous.checkedAtUtcMs, nowUtcMs, timezone);
+        const didRollFilter =
+          rolled.startUtc !== filterRef.current.startUtc ||
+          rolled.endUtc !== filterRef.current.endUtc ||
+          Boolean(rolled.undatedOnly) !== Boolean(filterRef.current.undatedOnly);
+        if (didRollFilter) {
+          setFilter(withQueryTimezone(rolled));
+        }
+        setRefreshTick((tick) => tick + 1);
+        if (pageRef.current === 'overview' && !didRollFilter) {
+          bumpOverviewRefresh();
+        }
+      }
+      localDayWatchRef.current = {
+        dayKey: nextDayKey || previous.dayKey,
+        checkedAtUtcMs: nowUtcMs
+      };
+      const waitMs = Math.min(msUntilNextLocalDay(nowUtcMs, timezone) + LOCAL_DAY_WATCH_SLACK_MS, LOCAL_DAY_WATCH_MAX_MS);
+      timer = window.setTimeout(inspectLocalDay, waitMs);
+    };
+    const onVisible = (): void => {
+      if (document.visibilityState === 'visible') {
+        inspectLocalDay();
+      }
+    };
+    inspectLocalDay();
+    window.addEventListener('focus', inspectLocalDay);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      window.removeEventListener('focus', inspectLocalDay);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [bumpOverviewRefresh, filter.timezone]);
 
   const handleToggleGlobalPause = async () => {
     const res = await getBridge().setGlobalPaused(!globalPaused);
@@ -422,7 +527,7 @@ export const App: React.FC = () => {
             <button className="btn btn-sm" onClick={handleToggleGlobalPause}>
               {globalPaused ? '恢复全局监听' : '暂停全局监听'}
             </button>
-            <button className="btn btn-sm btn-primary" onClick={() => setRefreshTick((t) => t + 1)}>
+            <button className="btn btn-sm btn-primary" onClick={handleManualRefresh}>
               刷新视图
             </button>
           </div>
@@ -492,7 +597,7 @@ export const App: React.FC = () => {
               onExport={(format) => {
                 void handleExport(format, 'sessions');
               }}
-              onRefresh={() => setRefreshTick((t) => t + 1)}
+              onRefresh={handleManualRefresh}
             />
           )}
 
@@ -563,7 +668,7 @@ export const App: React.FC = () => {
           {page === 'sources' && (
             <SourcesDiagnosticsPage
               refreshTick={refreshTick}
-              onChanged={() => setRefreshTick((t) => t + 1)}
+              onChanged={handleManualRefresh}
             />
           )}
 

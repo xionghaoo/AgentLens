@@ -5,6 +5,13 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+#[path = "metrics_sql.rs"]
+mod metrics_sql;
+#[path = "metrics_dashboard.rs"]
+mod metrics_dashboard;
+#[path = "metrics_cache.rs"]
+mod metrics_cache;
+
 const TIME_SLOT_UTC_SQL: &str = "CASE
   WHEN uf.time_utc IS NULL THEN NULL
   WHEN uf.time_utc >= '1972-01-01T00:00:00Z'
@@ -297,8 +304,8 @@ struct SeriesAcc {
 pub fn handle(db: &mut Connection, cmd: &str, p: &Value) -> Result<Value> {
     let normalized = cmd.strip_prefix("agentlens:").unwrap_or(cmd);
     match normalized {
-        "query_overview" => query_overview(db, p),
-        "query_usage" => query_usage(db, p),
+        "query_overview" => metrics_cache::run_cached(db, "query_overview", p, query_overview),
+        "query_usage" => metrics_cache::run_cached(db, "query_usage", p, query_usage),
         other => Err(anyhow!("unsupported metrics command: {other}")),
     }
 }
@@ -306,11 +313,29 @@ pub fn handle(db: &mut Connection, cmd: &str, p: &Value) -> Result<Value> {
 fn query_overview(db: &Connection, p: &Value) -> Result<Value> {
     let filter = parse_overview_filter(p);
     let timezone = resolve_timezone(filter.timezone.as_deref());
+    metrics_sql::register_metrics_sql_helpers(db)?;
     let sources = load_sources(db)?;
     let filtered_sources: Vec<SourceRow> = sources
         .into_iter()
         .filter(|s| source_matches_filter(s, &filter))
         .collect();
+    let source_ids: Vec<String> = filtered_sources.iter().map(|s| s.id.clone()).collect();
+    let session_counts = query_overview_session_counts(db, &filter, &source_ids)?;
+    let turn_counts = query_overview_turn_counts(db, &filter, &source_ids)?;
+    let usage_buckets_by_source = query_overview_usage_buckets(db, &filter, &source_ids)?;
+    let tool_failures_by_source = query_overview_tool_failures(db, &filter, &source_ids)?;
+    let fallback_source_ids: Vec<String> = filtered_sources
+        .iter()
+        .filter(|src| {
+            usage_buckets_by_source
+                .get(&src.id)
+                .map(|rows| rows.is_empty())
+                .unwrap_or(true)
+                && session_counts.get(&src.id).copied().unwrap_or(0) > 0
+        })
+        .map(|src| src.id.clone())
+        .collect();
+    let event_days_by_source = query_overview_event_days(db, &filter, &fallback_source_ids)?;
 
     let mut by_source: Vec<Value> = Vec::new();
     let mut coverage_notices: Vec<String> = Vec::new();
@@ -336,98 +361,14 @@ fn query_overview(db: &Connection, p: &Value) -> Result<Value> {
     let mut day_key_cache: HashMap<String, String> = HashMap::new();
 
     for src in &filtered_sources {
-        let mut src_filter = filter.clone();
-        src_filter.source_id = Some(src.id.clone());
-
-        let (ses_clauses, ses_params) = build_overview_session_where(&filter, &src.id);
-        let session_count = query_count(
-            db,
-            &format!(
-                "SELECT COUNT(*) AS cnt FROM sessions s WHERE {}",
-                ses_clauses.join(" AND ")
-            ),
-            &ses_params,
-        )?;
+        let session_count = session_counts.get(&src.id).copied().unwrap_or(0);
         total_sessions += session_count;
-
-        let turns_count = if ses_clauses.len() == 1 {
-            query_count(
-                db,
-                "SELECT COUNT(*) AS cnt FROM turns WHERE source_id = ?",
-                &[SqlValue::Text(src.id.clone())],
-            )?
-        } else {
-            query_count(
-                db,
-                &format!(
-                    "SELECT COUNT(*) AS cnt
-                     FROM turns t
-                     JOIN sessions s ON s.id = t.session_id
-                     WHERE {}",
-                    ses_clauses.join(" AND ")
-                ),
-                &ses_params,
-            )?
-        };
-
-        let (uf_sql, uf_params, uf_needs_session_join) =
-            build_source_scoped_where(&src_filter, &src.id, "uf", "s");
-        let usage_sql = format!(
-            "SELECT
-               {TIME_SLOT_UTC_SQL} AS time_slot_utc,
-               uf.semantics AS semantics,
-               COUNT(*) AS row_count,
-               SUM(CASE WHEN uf.scope = 'request' THEN 1 ELSE 0 END) AS req_count,
-               SUM(CASE WHEN uf.scope = 'request' AND (uf.input_raw IS NOT NULL OR uf.total_input_value IS NOT NULL) THEN 1 ELSE 0 END) AS verified_req_count,
-               SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache') THEN uf.total_input_value END) AS sum_total_input,
-               SUM(CASE WHEN uf.semantics = 'includes_cache' THEN uf.uncached_derived END) AS sum_uncached,
-               SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache', 'separate_fields') THEN uf.cache_read_raw END) AS sum_cache_read,
-               SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache', 'separate_fields') THEN uf.cache_write_raw END) AS sum_cache_write,
-               SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache', 'separate_fields') THEN uf.output_raw END) AS sum_output,
-               SUM(uf.reasoning_raw) AS sum_reasoning,
-               SUM(
-                 CASE
-                   WHEN uf.semantics IN ('includes_cache', 'excludes_cache')
-                    AND uf.total_input_value > 0
-                    AND uf.cache_read_raw IS NOT NULL
-                    AND uf.cache_read_raw <= uf.total_input_value
-                   THEN uf.cache_read_raw
-                   ELSE 0
-                 END
-               ) AS cache_num,
-               SUM(
-                 CASE
-                   WHEN uf.semantics IN ('includes_cache', 'excludes_cache')
-                    AND uf.total_input_value > 0
-                    AND uf.cache_read_raw IS NOT NULL
-                    AND uf.cache_read_raw <= uf.total_input_value
-                   THEN uf.total_input_value
-                   ELSE 0
-                 END
-               ) AS cache_den,
-               SUM(
-                 CASE
-                   WHEN uf.semantics IN ('includes_cache', 'excludes_cache')
-                    AND uf.total_input_value > 0
-                    AND uf.cache_read_raw IS NOT NULL
-                    AND uf.cache_read_raw <= uf.total_input_value
-                   THEN 1
-                   ELSE 0
-                 END
-               ) AS cache_samples
-             FROM usage_facts uf
-             {}
-             WHERE uf.counted = 1 {uf_sql}
-             GROUP BY time_slot_utc, uf.semantics",
-            if uf_needs_session_join {
-                "JOIN sessions s ON s.id = uf.session_id"
-            } else {
-                ""
-            }
-        );
-        let usage_buckets = query_usage_buckets(db, &usage_sql, &uf_params)?;
-
-        let tool_failures = count_tool_failures(db, &filter, &src.id)?;
+        let turns_count = turn_counts.get(&src.id).copied().unwrap_or(0);
+        let empty_buckets: Vec<UsageBucketRow> = Vec::new();
+        let usage_buckets = usage_buckets_by_source
+            .get(&src.id)
+            .unwrap_or(&empty_buckets);
+        let tool_failures = tool_failures_by_source.get(&src.id).copied().unwrap_or(0);
         global_tool_failures += tool_failures;
 
         let mut semantics_set: Vec<String> = Vec::new();
@@ -443,7 +384,7 @@ fn query_overview(db: &Connection, p: &Value) -> Result<Value> {
         let mut src_cache_den: i64 = 0;
         let mut src_cache_samples: i64 = 0;
 
-        for r in &usage_buckets {
+        for r in usage_buckets.iter() {
             if !semantics_set.iter().any(|s| s == &r.semantics) {
                 semantics_set.push(r.semantics.clone());
             }
@@ -517,35 +458,22 @@ fn query_overview(db: &Connection, p: &Value) -> Result<Value> {
         }
 
         if usage_buckets.is_empty() && session_count > 0 {
-            let (ev_sql, ev_params, ev_needs_session_join) =
-                build_source_scoped_where(&src_filter, &src.id, "e", "s");
-            let ev_query = format!(
-                "SELECT e.time_utc, COUNT(*) AS cnt
-                 FROM events e
-                 {}
-                 WHERE 1=1 {ev_sql}
-                 GROUP BY COALESCE(substr(e.time_utc, 1, 10), 'undated')",
-                if ev_needs_session_join {
-                    "JOIN sessions s ON s.id = e.session_id"
-                } else {
-                    ""
+            if let Some(ev_days) = event_days_by_source.get(&src.id) {
+                for (time_utc, cnt) in ev_days {
+                    let day_bucket = resolve_day_bucket(time_utc.as_deref(), &timezone, &mut day_key_cache);
+                    let t_key = format!("{day_bucket}|{}", src.id);
+                    trend_map.entry(t_key).or_insert_with(|| TrendPoint {
+                        bucket: day_bucket,
+                        agent: src.agent.clone(),
+                        source_id: src.id.clone(),
+                        confirmed_requests: None,
+                        events_count: *cnt,
+                        total_input: None,
+                        cache_read: None,
+                        output: None,
+                        semantics: "unknown".to_string(),
+                    });
                 }
-            );
-            let ev_days = query_event_days(db, &ev_query, &ev_params)?;
-            for (time_utc, cnt) in ev_days {
-                let day_bucket = resolve_day_bucket(time_utc.as_deref(), &timezone, &mut day_key_cache);
-                let t_key = format!("{day_bucket}|{}", src.id);
-                trend_map.entry(t_key).or_insert_with(|| TrendPoint {
-                    bucket: day_bucket,
-                    agent: src.agent.clone(),
-                    source_id: src.id.clone(),
-                    confirmed_requests: None,
-                    events_count: cnt,
-                    total_input: None,
-                    cache_read: None,
-                    output: None,
-                    semantics: "unknown".to_string(),
-                });
             }
         }
 
@@ -811,68 +739,21 @@ fn query_overview(db: &Connection, p: &Value) -> Result<Value> {
         "trends": trends_json,
         "recentSessions": recent_sessions,
         "availableProjects": available_projects,
-        "availableModels": available_models
+        "availableModels": available_models,
+        "dashboard": metrics_dashboard::query_dashboard(db, &filter, &timezone)?
     }))
 }
 
 fn query_usage(db: &Connection, p: &Value) -> Result<Value> {
     let filter = parse_filter_value(p.get("filter").unwrap_or(&Value::Null));
     let timezone = resolve_timezone(filter.timezone.as_deref());
+    metrics_sql::register_metrics_sql_helpers(db)?;
     let granularity = nonempty_str(p, &["granularity"]).unwrap_or_else(|| "day".to_string());
     let group_by = nonempty_str(p, &["groupBy", "group_by"]).unwrap_or_else(|| "agent".to_string());
-
-    let mut clauses: Vec<String> = vec!["1 = 1".to_string()];
-    let mut params: Vec<SqlValue> = Vec::new();
-    let mut filter_needs_session_join = false;
-
-    if let Some(agent) = filter.agent.as_deref() {
-        if agent != "all" {
-            clauses.push("src.agent = ?".to_string());
-            params.push(SqlValue::Text(agent.to_string()));
-        }
-    }
-    if let Some(source_id) = filter.source_id.as_deref() {
-        if source_id != "all" {
-            clauses.push("uf.source_id = ?".to_string());
-            params.push(SqlValue::Text(source_id.to_string()));
-        }
-    }
-    if let Some(project_key) = filter.project_key.as_deref() {
-        if project_key != "all" {
-            clauses.push("s.project_key = ?".to_string());
-            params.push(SqlValue::Text(project_key.to_string()));
-            filter_needs_session_join = true;
-        }
-    }
-    if let Some(model) = filter.model.as_deref() {
-        if model != "all" {
-            clauses.push("COALESCE(uf.model, s.model) = ?".to_string());
-            params.push(SqlValue::Text(model.to_string()));
-            filter_needs_session_join = true;
-        }
-    }
-    if filter.undated_only {
-        clauses.push("uf.time_utc IS NULL".to_string());
-    } else {
-        if let Some(start) = filter.start_utc.as_deref() {
-            clauses.push(if filter.include_undated {
-                "(uf.time_utc IS NULL OR uf.time_utc >= ?)".to_string()
-            } else {
-                "uf.time_utc >= ?".to_string()
-            });
-            params.push(SqlValue::Text(start.to_string()));
-        }
-        if let Some(end) = filter.end_utc.as_deref() {
-            clauses.push(if filter.include_undated {
-                "(uf.time_utc IS NULL OR uf.time_utc < ?)".to_string()
-            } else {
-                "uf.time_utc < ?".to_string()
-            });
-            params.push(SqlValue::Text(end.to_string()));
-        }
-    }
-
-    let where_sql = clauses.join(" AND ");
+    let usage_where = build_usage_fact_where(&filter, false);
+    let where_sql = usage_where.sql;
+    let params = usage_where.params;
+    let filter_needs_session_join = usage_where.needs_session_join;
     let needs_session_join =
         filter_needs_session_join || group_by == "project" || group_by == "model";
     let dim_expr = if group_by == "project" {
@@ -1327,105 +1208,36 @@ fn query_daily_token_totals(
     needs_session_join: bool,
     timezone: &str,
 ) -> Result<Value> {
-    let sql = format!(
-        "SELECT uf.time_utc, uf.total_input_value, uf.output_raw, uf.scope, uf.mode, uf.semantics, src.agent
-         FROM usage_facts uf
-         JOIN sources src ON src.id = uf.source_id
-         {}
-         WHERE {where_sql} AND uf.counted = 1",
-        if needs_session_join {
-            "JOIN sessions s ON s.id = uf.session_id"
-        } else {
-            ""
-        }
-    );
-    let mut stmt = db.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-        Ok((
-            row_opt_string(row, 0)?,
-            row_i64(row, 1)?,
-            row_i64(row, 2)?,
-            row_string(row, 3)?,
-            row_string(row, 4)?,
-            row_string(row, 5)?,
-            row_string(row, 6)?,
-        ))
-    })?;
-
-    let mut day_map: HashMap<String, DailyTokenAcc> = HashMap::new();
-    let mut excluded_incomparable: i64 = 0;
-    let mut excluded_snapshot_or_cumulative: i64 = 0;
-    let mut excluded_undated: i64 = 0;
-    let mut excluded_missing_fields: i64 = 0;
-    let mut day_cache: HashMap<String, String> = HashMap::new();
-
-    for row in rows {
-        let (time_utc, total_input, output_raw, scope, mode, semantics, agent) = row?;
-        if is_incomparable_daily_source(&agent, &semantics) {
-            excluded_incomparable += 1;
-            continue;
-        }
-        if is_snapshot_or_cumulative_usage(&scope, &mode) {
-            excluded_snapshot_or_cumulative += 1;
-            continue;
-        }
-        let Some(time_utc) = time_utc.filter(|value| !value.is_empty()) else {
-            excluded_undated += 1;
-            continue;
-        };
-        let (Some(input), Some(output)) = (total_input, output_raw) else {
-            excluded_missing_fields += 1;
-            continue;
-        };
-        let day = resolve_usage_local_day(&time_utc, timezone, &mut day_cache);
-        if day == "undated" {
-            excluded_undated += 1;
-            continue;
-        }
-        let acc = day_map.entry(day).or_insert(DailyTokenAcc {
-            input: 0,
-            output: 0,
-            record_count: 0,
-        });
-        acc.input += i128::from(input);
-        acc.output += i128::from(output);
-        acc.record_count += 1;
-    }
-
-    let mut days: Vec<(String, DailyTokenAcc)> = day_map.into_iter().collect();
-    days.sort_by(|left, right| right.0.cmp(&left.0));
+    let aggregates = metrics_sql::query_daily_aggregates(
+        db,
+        where_sql,
+        params,
+        needs_session_join,
+        timezone,
+    )?;
+    let days = aggregates
+        .days_desc
+        .into_iter()
+        .map(|(date, acc)| {
+            (
+                date,
+                DailyTokenAcc {
+                    input: acc.input,
+                    output: acc.output,
+                    record_count: acc.record_count,
+                },
+            )
+        })
+        .collect();
     let totals = DailyTokenTotals {
         today_date: local_today_key(timezone),
         days,
-        excluded_incomparable,
-        excluded_snapshot_or_cumulative,
-        excluded_undated,
-        excluded_missing_fields,
+        excluded_incomparable: aggregates.excluded_incomparable,
+        excluded_snapshot_or_cumulative: aggregates.excluded_snapshot_or_cumulative,
+        excluded_undated: aggregates.excluded_undated,
+        excluded_missing_fields: aggregates.excluded_missing_fields,
     };
     daily_totals_to_json(&totals, timezone)
-}
-
-fn is_incomparable_daily_source(agent: &str, semantics: &str) -> bool {
-    agent == "cursor"
-        || agent == "antigravity"
-        || (semantics != "includes_cache" && semantics != "excludes_cache")
-}
-
-fn is_snapshot_or_cumulative_usage(scope: &str, mode: &str) -> bool {
-    scope != "request" || mode == "cumulative" || scope == "snapshot"
-}
-
-fn resolve_usage_local_day(
-    time_utc: &str,
-    timezone: &str,
-    cache: &mut HashMap<String, String>,
-) -> String {
-    if let Some(cached) = cache.get(time_utc) {
-        return cached.clone();
-    }
-    let formatted = format_day_key(time_utc, timezone);
-    cache.insert(time_utc.to_string(), formatted.clone());
-    formatted
 }
 
 fn local_today_key(timezone: &str) -> String {
@@ -1516,6 +1328,71 @@ fn daily_day_json(date: &str, acc: &DailyTokenAcc) -> Result<Value> {
 
 fn i128_to_i64(value: i128) -> Result<i64> {
     i64::try_from(value).map_err(|_| anyhow!("daily token total overflow"))
+}
+
+struct UsageFactWhere {
+    sql: String,
+    params: Vec<SqlValue>,
+    needs_session_join: bool,
+}
+
+fn build_usage_fact_where(filter: &QueryFilter, ignore_dates: bool) -> UsageFactWhere {
+    let mut clauses: Vec<String> = vec!["1 = 1".to_string()];
+    let mut params: Vec<SqlValue> = Vec::new();
+    let mut needs_session_join = false;
+    if let Some(agent) = filter.agent.as_deref() {
+        if agent != "all" {
+            clauses.push("src.agent = ?".to_string());
+            params.push(SqlValue::Text(agent.to_string()));
+        }
+    }
+    if let Some(source_id) = filter.source_id.as_deref() {
+        if source_id != "all" {
+            clauses.push("uf.source_id = ?".to_string());
+            params.push(SqlValue::Text(source_id.to_string()));
+        }
+    }
+    if let Some(project_key) = filter.project_key.as_deref() {
+        if project_key != "all" {
+            clauses.push("s.project_key = ?".to_string());
+            params.push(SqlValue::Text(project_key.to_string()));
+            needs_session_join = true;
+        }
+    }
+    if let Some(model) = filter.model.as_deref() {
+        if model != "all" {
+            clauses.push("COALESCE(uf.model, s.model) = ?".to_string());
+            params.push(SqlValue::Text(model.to_string()));
+            needs_session_join = true;
+        }
+    }
+    if !ignore_dates {
+        if filter.undated_only {
+            clauses.push("uf.time_utc IS NULL".to_string());
+        } else {
+            if let Some(start) = filter.start_utc.as_deref() {
+                clauses.push(if filter.include_undated {
+                    "(uf.time_utc IS NULL OR uf.time_utc >= ?)".to_string()
+                } else {
+                    "uf.time_utc >= ?".to_string()
+                });
+                params.push(SqlValue::Text(start.to_string()));
+            }
+            if let Some(end) = filter.end_utc.as_deref() {
+                clauses.push(if filter.include_undated {
+                    "(uf.time_utc IS NULL OR uf.time_utc < ?)".to_string()
+                } else {
+                    "uf.time_utc < ?".to_string()
+                });
+                params.push(SqlValue::Text(end.to_string()));
+            }
+        }
+    }
+    UsageFactWhere {
+        sql: clauses.join(" AND "),
+        params,
+        needs_session_join,
+    }
 }
 
 fn parse_overview_filter(p: &Value) -> QueryFilter {
@@ -1672,9 +1549,20 @@ fn source_matches_filter(src: &SourceRow, filter: &QueryFilter) -> bool {
     true
 }
 
-fn build_overview_session_where(filter: &QueryFilter, source_id: &str) -> (Vec<String>, Vec<SqlValue>) {
-    let mut clauses = vec!["s.source_id = ?".to_string()];
-    let mut params = vec![SqlValue::Text(source_id.to_string())];
+fn source_in_clause(source_ids: &[String]) -> (String, Vec<SqlValue>) {
+    let placeholders = source_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let params = source_ids
+        .iter()
+        .map(|id| SqlValue::Text(id.clone()))
+        .collect();
+    (placeholders, params)
+}
+
+fn append_overview_session_filters(
+    filter: &QueryFilter,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
     if let Some(project_key) = filter.project_key.as_deref() {
         if project_key != "all" {
             clauses.push("s.project_key = ?".to_string());
@@ -1707,23 +1595,21 @@ fn build_overview_session_where(filter: &QueryFilter, source_id: &str) -> (Vec<S
             params.push(SqlValue::Text(end.to_string()));
         }
     }
-    (clauses, params)
 }
 
-fn build_source_scoped_where(
+fn append_overview_fact_filters(
     filter: &QueryFilter,
-    source_id: &str,
     table_alias: &str,
     session_alias: &str,
-) -> (String, Vec<SqlValue>, bool) {
-    let mut clauses = vec![format!("{table_alias}.source_id = ?")];
-    let mut params = vec![SqlValue::Text(source_id.to_string())];
-    let mut needs_session_join = false;
+    clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+    needs_session_join: &mut bool,
+) {
     if let Some(project_key) = filter.project_key.as_deref() {
         if project_key != "all" {
             clauses.push(format!("{session_alias}.project_key = ?"));
             params.push(SqlValue::Text(project_key.to_string()));
-            needs_session_join = true;
+            *needs_session_join = true;
         }
     }
     if let Some(model) = filter.model.as_deref() {
@@ -1732,7 +1618,7 @@ fn build_source_scoped_where(
                 "COALESCE({table_alias}.model, {session_alias}.model) = ?"
             ));
             params.push(SqlValue::Text(model.to_string()));
-            needs_session_join = true;
+            *needs_session_join = true;
         }
     }
     if filter.undated_only {
@@ -1755,19 +1641,168 @@ fn build_source_scoped_where(
             params.push(SqlValue::Text(end.to_string()));
         }
     }
-    (
-        format!(" AND {}", clauses.join(" AND ")),
-        params,
-        needs_session_join,
-    )
 }
 
-fn count_tool_failures(db: &Connection, filter: &QueryFilter, source_id: &str) -> Result<i64> {
+fn query_overview_session_counts(
+    db: &Connection,
+    filter: &QueryFilter,
+    source_ids: &[String],
+) -> Result<HashMap<String, i64>> {
+    if source_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (placeholders, mut params) = source_in_clause(source_ids);
+    let mut clauses = vec![format!("s.source_id IN ({placeholders})")];
+    append_overview_session_filters(filter, &mut clauses, &mut params);
+    let sql = format!(
+        "SELECT s.source_id, COUNT(*) AS cnt
+         FROM sessions s
+         WHERE {}
+         GROUP BY s.source_id",
+        clauses.join(" AND ")
+    );
+    query_grouped_counts(db, &sql, &params)
+}
+
+fn query_overview_turn_counts(
+    db: &Connection,
+    filter: &QueryFilter,
+    source_ids: &[String],
+) -> Result<HashMap<String, i64>> {
+    if source_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (placeholders, mut params) = source_in_clause(source_ids);
+    let mut clauses = vec![format!("s.source_id IN ({placeholders})")];
+    append_overview_session_filters(filter, &mut clauses, &mut params);
+    let sql = format!(
+        "SELECT s.source_id, COUNT(*) AS cnt
+         FROM turns t
+         JOIN sessions s ON s.id = t.session_id
+         WHERE {}
+         GROUP BY s.source_id",
+        clauses.join(" AND ")
+    );
+    query_grouped_counts(db, &sql, &params)
+}
+
+fn query_overview_usage_buckets(
+    db: &Connection,
+    filter: &QueryFilter,
+    source_ids: &[String],
+) -> Result<HashMap<String, Vec<UsageBucketRow>>> {
+    if source_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (placeholders, mut params) = source_in_clause(source_ids);
+    let mut clauses = vec![format!("uf.source_id IN ({placeholders})")];
+    let mut needs_session_join = false;
+    append_overview_fact_filters(
+        filter,
+        "uf",
+        "s",
+        &mut clauses,
+        &mut params,
+        &mut needs_session_join,
+    );
+    let sql = format!(
+        "SELECT
+           uf.source_id,
+           {TIME_SLOT_UTC_SQL} AS time_slot_utc,
+           uf.semantics AS semantics,
+           COUNT(*) AS row_count,
+           SUM(CASE WHEN uf.scope = 'request' THEN 1 ELSE 0 END) AS req_count,
+           SUM(CASE WHEN uf.scope = 'request' AND (uf.input_raw IS NOT NULL OR uf.total_input_value IS NOT NULL) THEN 1 ELSE 0 END) AS verified_req_count,
+           SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache') THEN uf.total_input_value END) AS sum_total_input,
+           SUM(CASE WHEN uf.semantics = 'includes_cache' THEN uf.uncached_derived END) AS sum_uncached,
+           SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache', 'separate_fields') THEN uf.cache_read_raw END) AS sum_cache_read,
+           SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache', 'separate_fields') THEN uf.cache_write_raw END) AS sum_cache_write,
+           SUM(CASE WHEN uf.semantics IN ('includes_cache', 'excludes_cache', 'separate_fields') THEN uf.output_raw END) AS sum_output,
+           SUM(uf.reasoning_raw) AS sum_reasoning,
+           SUM(
+             CASE
+               WHEN uf.semantics IN ('includes_cache', 'excludes_cache')
+                AND uf.total_input_value > 0
+                AND uf.cache_read_raw IS NOT NULL
+                AND uf.cache_read_raw <= uf.total_input_value
+               THEN uf.cache_read_raw
+               ELSE 0
+             END
+           ) AS cache_num,
+           SUM(
+             CASE
+               WHEN uf.semantics IN ('includes_cache', 'excludes_cache')
+                AND uf.total_input_value > 0
+                AND uf.cache_read_raw IS NOT NULL
+                AND uf.cache_read_raw <= uf.total_input_value
+               THEN uf.total_input_value
+               ELSE 0
+             END
+           ) AS cache_den,
+           SUM(
+             CASE
+               WHEN uf.semantics IN ('includes_cache', 'excludes_cache')
+                AND uf.total_input_value > 0
+                AND uf.cache_read_raw IS NOT NULL
+                AND uf.cache_read_raw <= uf.total_input_value
+               THEN 1
+               ELSE 0
+             END
+           ) AS cache_samples
+         FROM usage_facts uf
+         {}
+         WHERE uf.counted = 1 AND {}
+         GROUP BY uf.source_id, time_slot_utc, uf.semantics",
+        if needs_session_join {
+            "JOIN sessions s ON s.id = uf.session_id"
+        } else {
+            ""
+        },
+        clauses.join(" AND ")
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+        Ok((
+            row_string(row, 0)?,
+            UsageBucketRow {
+                time_slot_utc: row_opt_string(row, 1)?,
+                semantics: row_string(row, 2)?,
+                row_count: row_i64(row, 3)?.unwrap_or(0),
+                req_count: row_i64(row, 4)?.unwrap_or(0),
+                verified_req_count: row_i64(row, 5)?.unwrap_or(0),
+                sum_total_input: row_i64(row, 6)?,
+                sum_uncached: row_i64(row, 7)?,
+                sum_cache_read: row_i64(row, 8)?,
+                sum_cache_write: row_i64(row, 9)?,
+                sum_output: row_i64(row, 10)?,
+                sum_reasoning: row_i64(row, 11)?,
+                cache_num: row_i64(row, 12)?.unwrap_or(0),
+                cache_den: row_i64(row, 13)?.unwrap_or(0),
+                cache_samples: row_i64(row, 14)?.unwrap_or(0),
+            },
+        ))
+    })?;
+    let mut out: HashMap<String, Vec<UsageBucketRow>> = HashMap::new();
+    for row in rows {
+        let (source_id, bucket) = row?;
+        out.entry(source_id).or_default().push(bucket);
+    }
+    Ok(out)
+}
+
+fn query_overview_tool_failures(
+    db: &Connection,
+    filter: &QueryFilter,
+    source_ids: &[String],
+) -> Result<HashMap<String, i64>> {
+    if source_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (placeholders, mut params) = source_in_clause(source_ids);
     let mut clauses = vec![
-        "tc.source_id = ?".to_string(),
+        format!("tc.source_id IN ({placeholders})"),
         "tc.status = 'failure'".to_string(),
     ];
-    let mut params = vec![SqlValue::Text(source_id.to_string())];
     let mut needs_session_join = false;
     if let Some(project_key) = filter.project_key.as_deref() {
         if project_key != "all" {
@@ -1785,10 +1820,11 @@ fn count_tool_failures(db: &Connection, filter: &QueryFilter, source_id: &str) -
         params.push(SqlValue::Text(end.to_string()));
     }
     let sql = format!(
-        "SELECT COUNT(*) AS cnt
+        "SELECT tc.source_id, COUNT(*) AS cnt
          FROM tool_calls tc
          {}
-         WHERE {}",
+         WHERE {}
+         GROUP BY tc.source_id",
         if needs_session_join {
             "JOIN sessions s ON s.id = tc.session_id"
         } else {
@@ -1796,7 +1832,72 @@ fn count_tool_failures(db: &Connection, filter: &QueryFilter, source_id: &str) -
         },
         clauses.join(" AND ")
     );
-    query_count(db, &sql, &params)
+    query_grouped_counts(db, &sql, &params)
+}
+
+fn query_overview_event_days(
+    db: &Connection,
+    filter: &QueryFilter,
+    source_ids: &[String],
+) -> Result<HashMap<String, Vec<(Option<String>, i64)>>> {
+    if source_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (placeholders, mut params) = source_in_clause(source_ids);
+    let mut clauses = vec![format!("e.source_id IN ({placeholders})")];
+    let mut needs_session_join = false;
+    append_overview_fact_filters(
+        filter,
+        "e",
+        "s",
+        &mut clauses,
+        &mut params,
+        &mut needs_session_join,
+    );
+    let sql = format!(
+        "SELECT e.source_id, e.time_utc, COUNT(*) AS cnt
+         FROM events e
+         {}
+         WHERE {}
+         GROUP BY e.source_id, COALESCE(substr(e.time_utc, 1, 10), 'undated')",
+        if needs_session_join {
+            "JOIN sessions s ON s.id = e.session_id"
+        } else {
+            ""
+        },
+        clauses.join(" AND ")
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+        Ok((
+            row_string(row, 0)?,
+            row_opt_string(row, 1)?,
+            row_i64(row, 2)?.unwrap_or(0),
+        ))
+    })?;
+    let mut out: HashMap<String, Vec<(Option<String>, i64)>> = HashMap::new();
+    for row in rows {
+        let (source_id, time_utc, cnt) = row?;
+        out.entry(source_id).or_default().push((time_utc, cnt));
+    }
+    Ok(out)
+}
+
+fn query_grouped_counts(
+    db: &Connection,
+    sql: &str,
+    params: &[SqlValue],
+) -> Result<HashMap<String, i64>> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+        Ok((row_string(row, 0)?, row_i64(row, 1)?.unwrap_or(0)))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (key, cnt) = row?;
+        out.insert(key, cnt);
+    }
+    Ok(out)
 }
 
 fn list_recent_sessions(db: &Connection, filter: &QueryFilter, limit: i64) -> Result<Vec<Value>> {
@@ -1967,33 +2068,6 @@ fn load_sources(db: &Connection) -> Result<Vec<SourceRow>> {
     Ok(out)
 }
 
-fn query_usage_buckets(db: &Connection, sql: &str, params: &[SqlValue]) -> Result<Vec<UsageBucketRow>> {
-    let mut stmt = db.prepare(sql)?;
-    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-        Ok(UsageBucketRow {
-            time_slot_utc: row_opt_string(row, 0)?,
-            semantics: row_string(row, 1)?,
-            row_count: row_i64(row, 2)?.unwrap_or(0),
-            req_count: row_i64(row, 3)?.unwrap_or(0),
-            verified_req_count: row_i64(row, 4)?.unwrap_or(0),
-            sum_total_input: row_i64(row, 5)?,
-            sum_uncached: row_i64(row, 6)?,
-            sum_cache_read: row_i64(row, 7)?,
-            sum_cache_write: row_i64(row, 8)?,
-            sum_output: row_i64(row, 9)?,
-            sum_reasoning: row_i64(row, 10)?,
-            cache_num: row_i64(row, 11)?.unwrap_or(0),
-            cache_den: row_i64(row, 12)?.unwrap_or(0),
-            cache_samples: row_i64(row, 13)?.unwrap_or(0),
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
-}
-
 fn query_usage_agg(db: &Connection, sql: &str, params: &[SqlValue]) -> Result<Vec<UsageAggRow>> {
     let mut stmt = db.prepare(sql)?;
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -2016,22 +2090,6 @@ fn query_usage_agg(db: &Connection, sql: &str, params: &[SqlValue]) -> Result<Ve
             latest_context_encoded: row_opt_string(row, 15)?,
             latest_capacity_encoded: row_opt_string(row, 16)?,
         })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
-}
-
-fn query_event_days(
-    db: &Connection,
-    sql: &str,
-    params: &[SqlValue],
-) -> Result<Vec<(Option<String>, i64)>> {
-    let mut stmt = db.prepare(sql)?;
-    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-        Ok((row_opt_string(row, 0)?, row_i64(row, 1)?.unwrap_or(0)))
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -2105,12 +2163,6 @@ fn query_antigravity_steps(db: &Connection, sql: &str, params: &[SqlValue]) -> R
         out.push(row?);
     }
     Ok(out)
-}
-
-fn query_count(db: &Connection, sql: &str, params: &[SqlValue]) -> Result<i64> {
-    let mut stmt = db.prepare(sql)?;
-    let cnt = stmt.query_row(params_from_iter(params.iter()), |row| row_i64(row, 0))?;
-    Ok(cnt.unwrap_or(0))
 }
 
 fn query_exists(db: &Connection, sql: &str, params: &[SqlValue]) -> Result<bool> {
@@ -3294,5 +3346,684 @@ mod tests {
             json_i64_field(range, "output").unwrap_or(-1),
             json_i64_field(range, "total").unwrap_or(-1)
         );
+    }
+
+    fn query_overview_with(db: &mut Connection, filter: Value) -> Value {
+        handle(db, "query_overview", &json!({ "filter": filter })).expect("query_overview")
+    }
+
+    fn dashboard_of(overview: &Value) -> &Value {
+        overview.get("dashboard").expect("dashboard")
+    }
+
+    fn dashboard_day<'a>(dashboard: &'a Value, date: &str) -> &'a Value {
+        dashboard
+            .get("days")
+            .and_then(Value::as_array)
+            .expect("dashboard days")
+            .iter()
+            .find(|row| row.get("date").and_then(Value::as_str) == Some(date))
+            .unwrap_or_else(|| panic!("missing dashboard day {date}"))
+    }
+
+    fn ranking_total(dashboard: &Value, dimension: &str) -> i64 {
+        dashboard
+            .get("rankings")
+            .and_then(|rankings| rankings.get(dimension))
+            .and_then(Value::as_array)
+            .expect("rankings")
+            .iter()
+            .map(|row| json_i64_field(row, "total").unwrap_or(0))
+            .sum()
+    }
+
+    fn seed_dashboard_fixture(db: &Connection) {
+        seed_codex_source(db);
+        insert_source(db, "src-cursor", "cursor");
+        insert_source(db, "src-ag", "antigravity");
+        insert_usage_seed(
+            db,
+            &UsageSeed {
+                id: "dash-a",
+                source_id: "src-codex",
+                session_id: "ses-dash-a",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-21T01:00:00Z"),
+                time_utc: Some("2026-12-21T16:30:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(100),
+                output: Some(10),
+                cache_read: Some(40),
+                reasoning: Some(3),
+            },
+        );
+        insert_usage_seed(
+            db,
+            &UsageSeed {
+                id: "dash-b",
+                source_id: "src-codex",
+                session_id: "ses-dash-b",
+                project_key: "proj-b",
+                model: "gpt-b",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T16:30:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(200),
+                output: Some(20),
+                cache_read: Some(80),
+                reasoning: Some(4),
+            },
+        );
+        insert_usage_seed(
+            db,
+            &UsageSeed {
+                id: "dash-unknown",
+                source_id: "src-codex",
+                session_id: "ses-dash-unknown",
+                project_key: "proj-unknown",
+                model: "gpt-unknown",
+                session_start_utc: Some("2026-12-22T02:00:00Z"),
+                time_utc: Some("2026-12-22T03:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "excludes_cache",
+                counted: 1,
+                total_input: Some(50),
+                output: Some(5),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        db.execute(
+            "UPDATE sessions SET project_key = NULL, model = NULL WHERE id = 'ses-dash-unknown'",
+            [],
+        )
+        .expect("clear unknown session dims");
+        db.execute(
+            "UPDATE usage_facts SET model = NULL WHERE session_id = 'ses-dash-unknown'",
+            [],
+        )
+        .expect("clear unknown usage model");
+        insert_usage_seed(
+            db,
+            &UsageSeed {
+                id: "dash-cursor",
+                source_id: "src-cursor",
+                session_id: "ses-dash-cursor",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T04:00:00Z"),
+                scope: "request",
+                mode: "raw",
+                semantics: "separate_fields",
+                counted: 1,
+                total_input: None,
+                output: Some(350),
+                cache_read: Some(8000),
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            db,
+            &UsageSeed {
+                id: "dash-ag",
+                source_id: "src-ag",
+                session_id: "ses-dash-ag",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T05:00:00Z"),
+                scope: "step",
+                mode: "raw",
+                semantics: "unknown",
+                counted: 1,
+                total_input: None,
+                output: Some(20),
+                cache_read: Some(500),
+                reasoning: None,
+            },
+        );
+        insert_usage_seed(
+            db,
+            &UsageSeed {
+                id: "dash-trillion",
+                source_id: "src-codex",
+                session_id: "ses-dash-trillion",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-24T01:00:00Z"),
+                time_utc: Some("2026-12-24T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(1_000_000_000_000),
+                output: Some(2_000_000_000_000),
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+    }
+
+    #[test]
+    fn dashboard_days_match_daily_totals_and_ignore_date_range() {
+        let mut db = open_memory();
+        seed_dashboard_fixture(&db);
+        let overview = query_overview_with(
+            &mut db,
+            json!({
+                "timezone": "Asia/Shanghai",
+                "startUtc": "2026-12-22T00:00:00Z",
+                "endUtc": "2026-12-23T00:00:00Z"
+            }),
+        );
+        let dashboard = dashboard_of(&overview);
+        let days = dashboard.get("days").and_then(Value::as_array).expect("days");
+        assert_eq!(days.len(), 3);
+        assert_eq!(days[0].get("date").and_then(Value::as_str), Some("2026-12-22"));
+        assert_eq!(days[1].get("date").and_then(Value::as_str), Some("2026-12-23"));
+        assert_eq!(days[2].get("date").and_then(Value::as_str), Some("2026-12-24"));
+        assert_eq!(json_i64_field(dashboard_day(dashboard, "2026-12-22"), "input"), Some(150));
+        assert_eq!(json_i64_field(dashboard_day(dashboard, "2026-12-22"), "output"), Some(15));
+        assert_eq!(json_i64_field(dashboard_day(dashboard, "2026-12-22"), "total"), Some(165));
+        assert_eq!(json_i64_field(dashboard_day(dashboard, "2026-12-22"), "recordCount"), Some(2));
+        assert_eq!(json_i64_field(dashboard_day(dashboard, "2026-12-22"), "cacheRead"), Some(40));
+        assert_eq!(
+            json_i64_field(dashboard_day(dashboard, "2026-12-24"), "total"),
+            Some(3_000_000_000_000)
+        );
+        assert_eq!(
+            json_i64_field(dashboard_day(dashboard, "2026-12-23"), "input"),
+            Some(200)
+        );
+
+        let usage = query_usage_with(&mut db, json!({ "timezone": "Asia/Shanghai" }), "day");
+        let daily = daily_totals(&usage);
+        assert_eq!(
+            json_i64_field(day_row(daily, "2026-12-22"), "total"),
+            json_i64_field(dashboard_day(dashboard, "2026-12-22"), "total")
+        );
+        assert_eq!(
+            json_i64_field(daily.get("range").expect("range"), "total"),
+            Some(
+                days.iter()
+                    .map(|row| json_i64_field(row, "total").unwrap_or(0))
+                    .sum::<i64>()
+            )
+        );
+        assert_eq!(ranking_total(dashboard, "agent"), 275);
+        assert_eq!(ranking_total(dashboard, "model"), 275);
+        assert_eq!(ranking_total(dashboard, "project"), 275);
+    }
+
+    #[test]
+    fn dashboard_rankings_follow_filters_unknown_labels_and_exclude_incomparable() {
+        let mut db = open_memory();
+        seed_dashboard_fixture(&db);
+        let overview = query_overview_with(
+            &mut db,
+            json!({
+                "timezone": "UTC",
+                "startUtc": "2026-12-22T00:00:00Z",
+                "endUtc": "2026-12-23T00:00:00Z"
+            }),
+        );
+        let dashboard = dashboard_of(&overview);
+        let agent_ranks = dashboard
+            .get("rankings")
+            .and_then(|rankings| rankings.get("agent"))
+            .and_then(Value::as_array)
+            .expect("agent ranks");
+        assert_eq!(agent_ranks.len(), 1);
+        assert_eq!(agent_ranks[0].get("key").and_then(Value::as_str), Some("codex"));
+        assert_eq!(json_i64_field(&agent_ranks[0], "total"), Some(275));
+        let model_ranks = dashboard
+            .get("rankings")
+            .and_then(|rankings| rankings.get("model"))
+            .and_then(Value::as_array)
+            .expect("model ranks");
+        assert_eq!(model_ranks[0].get("key").and_then(Value::as_str), Some("gpt-b"));
+        assert_eq!(json_i64_field(&model_ranks[0], "total"), Some(220));
+        let unknown_model = model_ranks
+            .iter()
+            .find(|row| row.get("key").and_then(Value::as_str) == Some(""))
+            .expect("unknown model");
+        assert_eq!(unknown_model.get("label").and_then(Value::as_str), Some("未标注"));
+        assert_eq!(json_i64_field(unknown_model, "total"), Some(55));
+        let project_ranks = dashboard
+            .get("rankings")
+            .and_then(|rankings| rankings.get("project"))
+            .and_then(Value::as_array)
+            .expect("project ranks");
+        let unknown_project = project_ranks
+            .iter()
+            .find(|row| row.get("key").and_then(Value::as_str) == Some(""))
+            .expect("unknown project");
+        assert_eq!(
+            unknown_project.get("label").and_then(Value::as_str),
+            Some("未标注")
+        );
+        let excluded = dashboard
+            .get("excludedAgents")
+            .and_then(Value::as_array)
+            .expect("excludedAgents");
+        assert!(excluded.iter().any(|agent| agent.as_str() == Some("cursor")));
+        assert!(excluded.iter().any(|agent| agent.as_str() == Some("antigravity")));
+
+        let filtered = query_overview_with(
+            &mut db,
+            json!({
+                "timezone": "UTC",
+                "agent": "codex",
+                "projectKey": "proj-a",
+                "model": "gpt-a"
+            }),
+        );
+        let filtered_dashboard = dashboard_of(&filtered);
+        let filtered_days = filtered_dashboard
+            .get("days")
+            .and_then(Value::as_array)
+            .expect("filtered days");
+        assert_eq!(filtered_days.len(), 2);
+        assert_eq!(
+            json_i64_field(dashboard_day(filtered_dashboard, "2026-12-21"), "total"),
+            Some(110)
+        );
+        assert_eq!(
+            json_i64_field(dashboard_day(filtered_dashboard, "2026-12-24"), "total"),
+            Some(3_000_000_000_000)
+        );
+    }
+
+    #[test]
+    fn dashboard_undated_only_returns_empty_days() {
+        let mut db = open_memory();
+        seed_dashboard_fixture(&db);
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "dash-undated",
+                source_id: "src-codex",
+                session_id: "ses-dash-undated",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: None,
+                time_utc: None,
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(70),
+                output: Some(7),
+                cache_read: None,
+                reasoning: None,
+            },
+        );
+        let overview = query_overview_with(
+            &mut db,
+            json!({ "timezone": "UTC", "undatedOnly": true }),
+        );
+        let dashboard = dashboard_of(&overview);
+        assert!(dashboard
+            .get("days")
+            .and_then(Value::as_array)
+            .expect("days")
+            .is_empty());
+        assert_eq!(ranking_total(dashboard, "agent"), 0);
+    }
+
+    fn print_qa_rankings(label: &str, dashboard: &Value) {
+        for dimension in ["agent", "model", "project"] {
+            if let Some(ranks) = dashboard
+                .get("rankings")
+                .and_then(|rankings| rankings.get(dimension))
+                .and_then(Value::as_array)
+            {
+                println!(
+                    "qa_dashboard {label} ranking_{dimension} count={} total={} recordCount={}",
+                    ranks.len(),
+                    ranks
+                        .iter()
+                        .map(|row| json_i64_field(row, "total").unwrap_or(0))
+                        .sum::<i64>(),
+                    ranks
+                        .iter()
+                        .map(|row| json_i64_field(row, "recordCount").unwrap_or(0))
+                        .sum::<i64>()
+                );
+            }
+        }
+    }
+
+    fn reconcile_qa_scope(conn: &mut Connection, label: &str, filter: Value) {
+        let overview = query_overview_with(conn, filter.clone());
+        let dashboard = dashboard_of(&overview);
+        let usage = query_usage_with(conn, filter, "day");
+        let daily = daily_totals(&usage);
+        let range_total = json_i64_field(daily.get("range").expect("range"), "total");
+        println!(
+            "qa_dashboard {label} today={} day_count={} ranking_total={} usage_range_total={} excluded={}",
+            dashboard.get("today").and_then(Value::as_str).unwrap_or(""),
+            dashboard
+                .get("days")
+                .and_then(Value::as_array)
+                .map(|days| days.len())
+                .unwrap_or(0),
+            ranking_total(dashboard, "agent"),
+            range_total.unwrap_or(-1),
+            dashboard
+                .get("excludedAgents")
+                .and_then(Value::as_array)
+                .map(|agents| agents.len())
+                .unwrap_or(0)
+        );
+        if let Some(days) = daily.get("days").and_then(Value::as_array) {
+            for day in days {
+                println!(
+                    "qa_dashboard {label} usage_day date={} input={} output={} total={} recordCount={}",
+                    day.get("date").and_then(Value::as_str).unwrap_or(""),
+                    json_i64_field(day, "input").unwrap_or(-1),
+                    json_i64_field(day, "output").unwrap_or(-1),
+                    json_i64_field(day, "total").unwrap_or(-1),
+                    json_i64_field(day, "recordCount").unwrap_or(-1)
+                );
+            }
+        }
+        print_qa_rankings(label, dashboard);
+        assert_eq!(ranking_total(dashboard, "agent"), range_total.unwrap_or(0));
+        assert_eq!(ranking_total(dashboard, "model"), range_total.unwrap_or(0));
+        assert_eq!(ranking_total(dashboard, "project"), range_total.unwrap_or(0));
+    }
+
+    #[test]
+    #[ignore]
+    fn qa_dashboard_reconcile_and_timings() {
+        let db_path = std::env::var("AL_QA_DB").expect("AL_QA_DB");
+        let path = Path::new(&db_path);
+        assert!(path.is_absolute(), "AL_QA_DB must be an absolute path");
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open readonly qa db");
+        let timezone = "Asia/Shanghai";
+        let today = local_today_key(timezone);
+        let last_day = json!({
+            "timezone": timezone,
+            "startUtc": today,
+            "endUtc": today
+        });
+        let last_7_start = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d")
+            .ok()
+            .and_then(|date| date.checked_sub_signed(chrono::Duration::days(6)))
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| today.clone());
+        let last_7 = json!({
+            "timezone": timezone,
+            "startUtc": last_7_start,
+            "endUtc": today
+        });
+        let whole = json!({ "timezone": timezone });
+        let shanghai_day = json!({
+            "timezone": timezone,
+            "startUtc": "2026-12-22",
+            "endUtc": "2026-12-22"
+        });
+
+        let whole_overview = query_overview_with(&mut conn, whole.clone());
+        let whole_dashboard = dashboard_of(&whole_overview);
+        if let Some(days) = whole_dashboard.get("days").and_then(Value::as_array) {
+            for day in days {
+                println!(
+                    "qa_dashboard whole dashboard_day date={} input={} output={} total={} recordCount={} cacheRead={}",
+                    day.get("date").and_then(Value::as_str).unwrap_or(""),
+                    json_i64_field(day, "input").unwrap_or(-1),
+                    json_i64_field(day, "output").unwrap_or(-1),
+                    json_i64_field(day, "total").unwrap_or(-1),
+                    json_i64_field(day, "recordCount").unwrap_or(-1),
+                    json_i64_field(day, "cacheRead").unwrap_or(-1)
+                );
+            }
+        }
+        let whole_usage = query_usage_with(&mut conn, whole.clone(), "day");
+        let whole_daily = daily_totals(&whole_usage);
+        let dashboard_sum: i64 = whole_dashboard
+            .get("days")
+            .and_then(Value::as_array)
+            .expect("whole days")
+            .iter()
+            .map(|row| json_i64_field(row, "total").unwrap_or(0))
+            .sum();
+        assert_eq!(
+            dashboard_sum,
+            json_i64_field(whole_daily.get("range").expect("range"), "total").unwrap_or(0)
+        );
+
+        reconcile_qa_scope(&mut conn, "last_1_day", last_day);
+        reconcile_qa_scope(&mut conn, "last_7_days", last_7);
+        reconcile_qa_scope(&mut conn, "whole", whole.clone());
+        reconcile_qa_scope(&mut conn, "shanghai_2026_12_22", shanghai_day);
+
+        for run in 1..=5 {
+            let overview_started = std::time::Instant::now();
+            let _ = query_overview_with(&mut conn, whole.clone());
+            let overview_ms = overview_started.elapsed().as_millis();
+            let usage_started = std::time::Instant::now();
+            let _ = query_usage_with(&mut conn, whole.clone(), "day");
+            let usage_ms = usage_started.elapsed().as_millis();
+            println!(
+                "qa_dashboard timing run={} overview_ms={} usage_ms={}",
+                run, overview_ms, usage_ms
+            );
+        }
+    }
+
+    fn temp_metrics_db_path(prefix: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("agentlens-metrics-{prefix}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("agentlens.db")
+    }
+
+    fn overview_total_sessions(overview: &Value) -> i64 {
+        overview
+            .get("totalSessions")
+            .and_then(Value::as_i64)
+            .expect("totalSessions")
+    }
+
+    fn usage_range_records(usage: &Value) -> i64 {
+        json_i64_field(daily_totals(usage).get("range").expect("range"), "recordCount").unwrap_or(0)
+    }
+
+    #[test]
+    fn dashboard_excluded_agents_include_connected_sources_without_comparable_usage() {
+        let mut db = open_memory();
+        seed_codex_source(&db);
+        insert_source(&db, "src-cursor", "cursor");
+        insert_usage_seed(
+            &db,
+            &UsageSeed {
+                id: "codex-only",
+                source_id: "src-codex",
+                session_id: "ses-codex-only",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(40),
+                output: Some(4),
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+        let overview = query_overview_with(&mut db, json!({ "timezone": "UTC" }));
+        let excluded = dashboard_of(&overview)
+            .get("excludedAgents")
+            .and_then(Value::as_array)
+            .expect("excludedAgents");
+        assert!(excluded.iter().any(|agent| agent.as_str() == Some("cursor")));
+        assert!(!excluded.iter().any(|agent| agent.as_str() == Some("codex")));
+    }
+
+    #[test]
+    fn metrics_cache_invalidates_after_cross_connection_write() {
+        let db_path = temp_metrics_db_path("cross-write");
+        let mut conn = crate::db::open(&db_path).expect("open file db");
+        seed_codex_source(&conn);
+        insert_usage_seed(
+            &conn,
+            &UsageSeed {
+                id: "cache-a",
+                source_id: "src-codex",
+                session_id: "ses-cache-a",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(40),
+                output: Some(4),
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+        let first_overview = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        let first_usage = query_usage_with(&mut conn, json!({ "timezone": "UTC" }), "day");
+        assert_eq!(overview_total_sessions(&first_overview), 1);
+        assert_eq!(usage_range_records(&first_usage), 1);
+        let cached_overview = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        let cached_usage = query_usage_with(&mut conn, json!({ "timezone": "UTC" }), "day");
+        assert_eq!(overview_total_sessions(&cached_overview), 1);
+        assert_eq!(usage_range_records(&cached_usage), 1);
+
+        let writer = crate::db::open(&db_path).expect("open writer");
+        insert_usage_seed(
+            &writer,
+            &UsageSeed {
+                id: "cache-b",
+                source_id: "src-codex",
+                session_id: "ses-cache-b",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T03:00:00Z"),
+                time_utc: Some("2026-12-22T04:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(50),
+                output: Some(5),
+                cache_read: Some(12),
+                reasoning: None,
+            },
+        );
+        drop(writer);
+
+        let after_overview = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        let after_usage = query_usage_with(&mut conn, json!({ "timezone": "UTC" }), "day");
+        assert_eq!(overview_total_sessions(&after_overview), 2);
+        assert_eq!(usage_range_records(&after_usage), 2);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(db_path.parent().expect("temp parent"));
+    }
+
+    #[test]
+    fn metrics_cache_skips_transactions_and_same_connection_writes_stay_fresh() {
+        let db_path = temp_metrics_db_path("tx-write");
+        let mut conn = crate::db::open(&db_path).expect("open file db");
+        seed_codex_source(&conn);
+        insert_usage_seed(
+            &conn,
+            &UsageSeed {
+                id: "tx-a",
+                source_id: "src-codex",
+                session_id: "ses-tx-a",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T01:00:00Z"),
+                time_utc: Some("2026-12-22T02:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(40),
+                output: Some(4),
+                cache_read: Some(10),
+                reasoning: None,
+            },
+        );
+        let before = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        assert_eq!(overview_total_sessions(&before), 1);
+
+        conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+        insert_usage_seed(
+            &conn,
+            &UsageSeed {
+                id: "tx-b",
+                source_id: "src-codex",
+                session_id: "ses-tx-b",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T03:00:00Z"),
+                time_utc: Some("2026-12-22T04:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(50),
+                output: Some(5),
+                cache_read: Some(12),
+                reasoning: None,
+            },
+        );
+        let during_tx = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        assert_eq!(overview_total_sessions(&during_tx), 2);
+        conn.execute_batch("ROLLBACK").expect("rollback");
+        let after_rollback = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        assert_eq!(overview_total_sessions(&after_rollback), 1);
+
+        insert_usage_seed(
+            &conn,
+            &UsageSeed {
+                id: "tx-c",
+                source_id: "src-codex",
+                session_id: "ses-tx-c",
+                project_key: "proj-a",
+                model: "gpt-a",
+                session_start_utc: Some("2026-12-22T05:00:00Z"),
+                time_utc: Some("2026-12-22T06:00:00Z"),
+                scope: "request",
+                mode: "delta",
+                semantics: "includes_cache",
+                counted: 1,
+                total_input: Some(60),
+                output: Some(6),
+                cache_read: Some(14),
+                reasoning: None,
+            },
+        );
+        let after_same_connection_write = query_overview_with(&mut conn, json!({ "timezone": "UTC" }));
+        assert_eq!(overview_total_sessions(&after_same_connection_write), 2);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(db_path.parent().expect("temp parent"));
     }
 }

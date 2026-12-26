@@ -250,9 +250,37 @@ export interface TrendPoint {
   semantics: InputSemantics | 'mixed';
 }
 
+export interface OverviewDashboardRank {
+  key: string;
+  label: string;
+  total: number;
+  recordCount: number;
+}
+
+export interface OverviewDashboardDay {
+  date: string;
+  input: number;
+  output: number;
+  total: number;
+  recordCount: number;
+  cacheRead: number | null;
+}
+
+export interface OverviewDashboard {
+  today: string;
+  days: OverviewDashboardDay[];
+  rankings: {
+    agent: OverviewDashboardRank[];
+    model: OverviewDashboardRank[];
+    project: OverviewDashboardRank[];
+  };
+  excludedAgents: string[];
+}
+
 export interface OverviewResponse {
   generatedAtUtc: string;
   timezone: string;
+  dashboard?: OverviewDashboard;
   filterSummary: {
     startUtc: string | null;
     endUtc: string | null;
@@ -412,6 +440,32 @@ export interface SessionTimelineResponse {
     outputValue: number | null;
     semantics: InputSemantics;
     sequence: number;
+  }>;
+  eventCount?: number;
+  comparableRequestCount?: number;
+  pagination?: {
+    page: number;
+    pageSize: number;
+    totalEvents: number;
+    totalPages: number;
+    startIndex: number;
+    endIndex: number;
+    turnEventCount: number;
+    unassignedEventCount: number;
+    unassignedStartIndex: number | null;
+    selectedEventGlobalIndex: number | null;
+    selectedEventPage: number | null;
+  };
+  turnIndex?: Array<{
+    turnId: string;
+    externalId: string | null;
+    sequence: number;
+    status: string;
+    basis: string;
+    startedAtUtc: string | null;
+    endedAtUtc: string | null;
+    eventCount: number;
+    firstGlobalIndex: number | null;
   }>;
 }
 

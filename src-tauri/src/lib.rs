@@ -4,6 +4,7 @@ pub mod experiments;
 pub mod hooks;
 pub mod ingest;
 pub mod insights;
+pub mod maintenance;
 pub mod metrics;
 pub mod sessions;
 pub mod sources;
@@ -48,6 +49,7 @@ const SOURCES_COMMANDS: &[&str] = &[
     "set_global_paused",
     "get_global_paused",
 ];
+const MAINTENANCE_COMMANDS: &[&str] = &["query_index_storage", "vacuum_index"];
 const P1_COMMANDS: &[&str] = &["p1"];
 const P1_MODULES: &[&str] = &["hooks", "billing", "experiments", "tray"];
 
@@ -96,6 +98,8 @@ pub fn run() {
             purge_index,
             set_global_paused,
             get_global_paused,
+            query_index_storage,
+            vacuum_index,
             p1
         ])
         .run(tauri::generate_context!())
@@ -140,6 +144,8 @@ define_ipc_command!(export_diagnostic_bundle);
 define_ipc_command!(purge_index);
 define_ipc_command!(set_global_paused);
 define_ipc_command!(get_global_paused);
+define_ipc_command!(query_index_storage);
+define_ipc_command!(vacuum_index);
 define_ipc_command!(p1);
 
 async fn run_ipc(
@@ -193,6 +199,9 @@ fn dispatch_command(
     }
     if SOURCES_COMMANDS.contains(&cmd) {
         return sources::handle(db, cmd, payload, app);
+    }
+    if MAINTENANCE_COMMANDS.contains(&cmd) {
+        return maintenance::handle(db, cmd, payload);
     }
     if P1_COMMANDS.contains(&cmd) {
         return dispatch_p1(db, payload, app);
@@ -259,6 +268,7 @@ fn is_whitelisted_command(cmd: &str) -> bool {
         || SESSIONS_COMMANDS.contains(&cmd)
         || INSIGHTS_COMMANDS.contains(&cmd)
         || SOURCES_COMMANDS.contains(&cmd)
+        || MAINTENANCE_COMMANDS.contains(&cmd)
         || P1_COMMANDS.contains(&cmd)
 }
 
@@ -324,6 +334,14 @@ mod tests {
         assert!(is_whitelisted_command("p1"));
         assert!(!is_whitelisted_command("hooks"));
         assert!(!is_whitelisted_command("billing"));
+    }
+
+    #[test]
+    fn maintenance_commands_are_whitelisted() {
+        assert!(is_whitelisted_command("query_index_storage"));
+        assert!(is_whitelisted_command("vacuum_index"));
+        assert!(!is_whitelisted_command("vacuum"));
+        assert!(!is_whitelisted_command("maintenance"));
     }
 
     #[test]

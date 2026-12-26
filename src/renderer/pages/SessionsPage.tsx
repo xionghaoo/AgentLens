@@ -12,12 +12,19 @@ import { getBridge } from '../api/client';
 import { AgentBadge, QualityBadge } from '../components/Badge';
 import { EvidenceDrawer } from '../components/EvidenceDrawer';
 import { FilterBar } from '../components/FilterBar';
-import { SessionTimelineView } from '../components/SessionTimelineView';
+import { MAX_TIMELINE_EVENTS_PER_PAGE, SessionTimelineView } from '../components/SessionTimelineView';
 
 const LONG_SESSION_EVENT_THRESHOLD = 5000;
 const LONG_SESSION_COMPARABLE_THRESHOLD = 500;
+const DEFAULT_TIMELINE_PAGE_SIZE = MAX_TIMELINE_EVENTS_PER_PAGE;
 
 function countTimelineEvents(timeline: SessionTimelineResponse): number {
+  if (typeof timeline.eventCount === 'number') {
+    return timeline.eventCount;
+  }
+  if (timeline.pagination) {
+    return timeline.pagination.totalEvents;
+  }
   let total = timeline.unassignedEvents.length;
   for (let i = 0; i < timeline.turns.length; i++) {
     total += timeline.turns[i].events.length;
@@ -25,10 +32,17 @@ function countTimelineEvents(timeline: SessionTimelineResponse): number {
   return total;
 }
 
+function countComparableRequests(timeline: SessionTimelineResponse): number {
+  if (typeof timeline.comparableRequestCount === 'number') {
+    return timeline.comparableRequestCount;
+  }
+  return timeline.comparableRequests.length;
+}
+
 function isLongSessionTimeline(timeline: SessionTimelineResponse): boolean {
   return (
     countTimelineEvents(timeline) >= LONG_SESSION_EVENT_THRESHOLD ||
-    timeline.comparableRequests.length >= LONG_SESSION_COMPARABLE_THRESHOLD
+    countComparableRequests(timeline) >= LONG_SESSION_COMPARABLE_THRESHOLD
   );
 }
 
@@ -100,9 +114,15 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
   const prevListQueryKeyRef = useRef<string | null>(null);
 
   const timelineReqSeqRef = useRef(0);
-  const timelineInFlightRef = useRef<{ sessionId: string; seq: number } | null>(null);
+  const timelineInFlightRef = useRef<{ sessionId: string; page: number; pageSize: number; seq: number } | null>(
+    null
+  );
   const timelinePendingAutoRef = useRef(false);
   const timelinePendingManualRef = useRef(false);
+  const timelinePageRef = useRef(1);
+  const timelinePageSizeRef = useRef(DEFAULT_TIMELINE_PAGE_SIZE);
+  const selectedEventIdRef = useRef<string | null>(selectedEventId);
+  selectedEventIdRef.current = selectedEventId;
   const prevRefreshTickRef = useRef(refreshTick);
 
   useEffect(() => {
@@ -174,8 +194,15 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
 
   const loadTimeline = useCallback(
     (sessionId: string, options: { manual: boolean; isInitial: boolean }) => {
+      const page = timelinePageRef.current;
+      const pageSize = timelinePageSizeRef.current;
       const inFlight = timelineInFlightRef.current;
-      if (inFlight && inFlight.sessionId === sessionId) {
+      if (
+        inFlight &&
+        inFlight.sessionId === sessionId &&
+        inFlight.page === page &&
+        inFlight.pageSize === pageSize
+      ) {
         if (options.manual) {
           timelinePendingManualRef.current = true;
         } else {
@@ -185,7 +212,7 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
       }
 
       const requestSeq = ++timelineReqSeqRef.current;
-      timelineInFlightRef.current = { sessionId, seq: requestSeq };
+      timelineInFlightRef.current = { sessionId, page, pageSize, seq: requestSeq };
       timelinePendingAutoRef.current = false;
       timelinePendingManualRef.current = false;
 
@@ -202,7 +229,11 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
       setTimelineError(null);
 
       getBridge()
-        .getSessionTimeline(sessionId)
+        .getSessionTimeline(sessionId, {
+          page,
+          pageSize,
+          locateEventId: selectedEventIdRef.current
+        })
         .then((res) => {
           if (!mountedRef.current) return;
           if (timelineReqSeqRef.current !== requestSeq || selectedSessionIdRef.current !== sessionId) {
@@ -226,7 +257,11 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
           setLoadingTimeline(false);
           setRefreshingTimeline(false);
 
-          if (pendingManual) {
+          const latestPage = timelinePageRef.current;
+          const latestPageSize = timelinePageSizeRef.current;
+          if (latestPage !== page || latestPageSize !== pageSize) {
+            loadTimeline(sessionId, { manual: false, isInitial: false });
+          } else if (pendingManual) {
             loadTimeline(sessionId, { manual: true, isInitial: false });
           } else if (pendingAuto) {
             if (isLong) {
@@ -268,6 +303,8 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
     timelinePendingManualRef.current = false;
 
     timelineRef.current = null;
+    timelinePageRef.current = 1;
+    timelinePageSizeRef.current = DEFAULT_TIMELINE_PAGE_SIZE;
     setTimeline(null);
     setTimelineError(null);
     setHasPendingTimelineUpdate(false);
@@ -283,6 +320,15 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
 
     loadTimeline(selectedSessionId, { manual: false, isInitial: true });
   }, [selectedSessionId, loadTimeline]);
+
+  const prevSelectedEventIdRef = useRef<string | null>(selectedEventId);
+  useEffect(() => {
+    if (prevSelectedEventIdRef.current === selectedEventId) return;
+    prevSelectedEventIdRef.current = selectedEventId;
+    const sid = selectedSessionIdRef.current;
+    if (!sid || !timelineRef.current || timelineRef.current.session.id !== sid) return;
+    loadTimeline(sid, { manual: false, isInitial: false });
+  }, [selectedEventId, loadTimeline]);
 
   // Handle background auto-refresh ticks without flashing empty or resetting timeline pagination
   useEffect(() => {
@@ -310,6 +356,18 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
   const isLongSession = useMemo(
     () => (activeTimeline ? isLongSessionTimeline(activeTimeline) : false),
     [activeTimeline]
+  );
+  const comparableRequestCount = activeTimeline ? countComparableRequests(activeTimeline) : 0;
+
+  const handleTimelinePageRequest = useCallback(
+    (page: number, pageSize: number) => {
+      timelinePageRef.current = page;
+      timelinePageSizeRef.current = pageSize;
+      const sid = selectedSessionIdRef.current;
+      if (!sid) return;
+      loadTimeline(sid, { manual: false, isInitial: false });
+    },
+    [loadTimeline]
   );
 
   const handleSessionKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -500,7 +558,7 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
                           : '刷新'}
                     </button>
                   )}
-                  {activeTimeline.comparableRequests.length >= 2 && (
+                  {comparableRequestCount >= 2 && (
                     <button
                       className="btn btn-sm btn-primary"
                       onClick={() => onOpenContextCompare(activeTimeline.session.id)}
@@ -579,6 +637,7 @@ export const SessionsPage: React.FC<SessionsPageProps> = ({
             selectedEventId={selectedEventId}
             onSelectEvent={onSelectEvent}
             onSelectSession={onSelectSession}
+            onRequestPage={handleTimelinePageRequest}
           />
         </div>
 

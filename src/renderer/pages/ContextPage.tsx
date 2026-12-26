@@ -18,6 +18,12 @@ const LONG_SESSION_EVENT_THRESHOLD = 5000;
 const LONG_SESSION_COMPARABLE_THRESHOLD = 500;
 
 function countTimelineEvents(timeline: SessionTimelineResponse): number {
+  if (typeof timeline.eventCount === 'number') {
+    return timeline.eventCount;
+  }
+  if (timeline.pagination) {
+    return timeline.pagination.totalEvents;
+  }
   let total = timeline.unassignedEvents.length;
   for (let i = 0; i < timeline.turns.length; i++) {
     total += timeline.turns[i].events.length;
@@ -25,10 +31,17 @@ function countTimelineEvents(timeline: SessionTimelineResponse): number {
   return total;
 }
 
+function countComparableRequests(timeline: SessionTimelineResponse): number {
+  if (typeof timeline.comparableRequestCount === 'number') {
+    return timeline.comparableRequestCount;
+  }
+  return timeline.comparableRequests.length;
+}
+
 function isLongSessionTimeline(timeline: SessionTimelineResponse): boolean {
   return (
     countTimelineEvents(timeline) >= LONG_SESSION_EVENT_THRESHOLD ||
-    timeline.comparableRequests.length >= LONG_SESSION_COMPARABLE_THRESHOLD
+    countComparableRequests(timeline) >= LONG_SESSION_COMPARABLE_THRESHOLD
   );
 }
 
@@ -174,7 +187,7 @@ export const ContextPage: React.FC<ContextPageProps> = ({
       setTimelineError(null);
 
       getBridge()
-        .getSessionTimeline(sessionId)
+        .getSessionTimeline(sessionId, { comparableRequestsOnly: true })
         .then((tl) => {
           if (!mountedRef.current) return;
           if (timelineReqSeqRef.current !== requestSeq || activeSessionIdRef.current !== sessionId) {
